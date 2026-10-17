@@ -29,4 +29,7 @@ libatlas3-base
 
 # OpenGL runtime. opencv-python-headless shouldn't need this, but some
 # of its image codecs still pull it in on ARM — cheap insurance.
+# OPTIONAL: install.sh installs this one separately, best-effort. It pulls
+# in Mesa + LLVM (the heaviest download in this file by far), so a slow or
+# failed libgl1 must never block or fail the required packages above.
 libgl1

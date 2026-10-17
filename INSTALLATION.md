@@ -98,7 +98,11 @@ These are the OS-level packages the camera software depends on.
 ```bash
 sudo apt update
 sudo apt install -y git python3-venv python3-pip v4l-utils avahi-daemon \
-                    libopenblas0 libatlas3-base libgl1
+                    libopenblas0 libatlas3-base
+
+# Optional (install.sh treats this as best-effort): it pulls in Mesa + LLVM,
+# the heaviest download of the set on a Pi Zero, and is not required.
+sudo apt install -y libgl1
 ```
 
 What each of these does:
@@ -107,7 +111,7 @@ What each of these does:
 - `v4l-utils` — command-line tools for inspecting your USB webcam (`/dev/video*`).
 - `avahi-daemon` — makes the Pi discoverable on the LAN as `securitylux-cam.local` so you never have to chase its IP.
 - `libopenblas0`, `libatlas3-base` — numerical libraries numpy's compiled extensions link against at runtime. Without `libopenblas0` you get `ImportError: libopenblas.so.0: cannot open shared object file` at startup.
-- `libgl1` — OpenGL runtime that some ARM builds of OpenCV still pull in even on the headless wheel.
+- `libgl1` (optional) — OpenGL runtime that some ARM builds of OpenCV still pull in even on the headless wheel. Heavy on a Pi Zero (Mesa + LLVM); the installer installs it last, best-effort, so it can never block the required packages.
 
 The same list is tracked in `camera_node/apt-requirements.txt` for future reference.
 

@@ -85,9 +85,34 @@ if [[ -f "$APT_REQ" ]]; then
     echo "==> Installing apt dependencies..."
     # shellcheck disable=SC2046
     APT_PACKAGES=$(grep -v '^[[:space:]]*#' "$APT_REQ" | grep -v '^[[:space:]]*$' | tr '\n' ' ')
-    if [[ -n "$APT_PACKAGES" ]]; then
-        apt-get update -qq
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $APT_PACKAGES
+    # libgl1 is optional insurance (see apt-requirements.txt): it drags in
+    # Mesa + LLVM, by far the heaviest download in the set, and the headless
+    # OpenCV wheel does not need it. Split it out and install it last,
+    # best-effort, so a slow or failed libgl1 can never block the required
+    # packages or fail the install.
+    OPTIONAL_PACKAGES=""
+    REQUIRED_PACKAGES=""
+    for pkg in $APT_PACKAGES; do
+        if [[ "$pkg" == "libgl1" ]]; then
+            OPTIONAL_PACKAGES="$OPTIONAL_PACKAGES $pkg"
+        else
+            REQUIRED_PACKAGES="$REQUIRED_PACKAGES $pkg"
+        fi
+    done
+    if [[ -n "$REQUIRED_PACKAGES" || -n "$OPTIONAL_PACKAGES" ]]; then
+        # No -qq on purpose: on a Pi Zero this step can take a long while,
+        # and silent apt looks identical to hung apt. Show the progress.
+        apt-get update
+    fi
+    if [[ -n "$REQUIRED_PACKAGES" ]]; then
+        # shellcheck disable=SC2086
+        DEBIAN_FRONTEND=noninteractive apt-get install -y $REQUIRED_PACKAGES
+    fi
+    if [[ -n "$OPTIONAL_PACKAGES" ]]; then
+        echo "==> Installing optional packages (best-effort):$OPTIONAL_PACKAGES"
+        # shellcheck disable=SC2086
+        DEBIAN_FRONTEND=noninteractive apt-get install -y $OPTIONAL_PACKAGES || \
+            echo "    WARNING: optional package(s) did not install:$OPTIONAL_PACKAGES - continuing without them."
     fi
 else
     echo "==> No apt-requirements.txt — skipping apt step."
