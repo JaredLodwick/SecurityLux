@@ -125,8 +125,11 @@ function redescribeEvent(hub, eventId) {
     if (!hub.store) return { ok: false, error: "event store unavailable" };
     const event = hub.store.getEvent(eventId);
     if (!event) return { ok: false, error: "event not found" };
-    // Offline alerts have their own wording and no track to re-read.
-    if (event.type === "camera_offline") return { ok: true, event };
+    // Offline alerts and door events have their own wording and no track
+    // to re-read — running the person describer over them would replace
+    // "The trash room door opened." with a sentence about someone who may
+    // not even be in frame.
+    if (event.type === "camera_offline" || event.type === "door") return { ok: true, event };
 
     const description = describeEvent({
         camId: event.cam_id,
@@ -157,7 +160,7 @@ function redescribeAll(hub, camId) {
     const events = hub.store.queryEvents({ camId, limit: 500 });
     let updated = 0;
     for (const event of events) {
-        if (event.type === "camera_offline") continue;
+        if (event.type === "camera_offline" || event.type === "door") continue;
         if (redescribeEvent(hub, event.id).ok) updated += 1;
     }
     return { updated };

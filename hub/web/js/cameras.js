@@ -13,7 +13,7 @@
     "use strict";
 
     const SL = global.SL;
-    const { el, clear, api, toast, confirmAction, formatRelative, formatClock } = SL;
+    const { el, clear, api, toast, confirmAction, formatRelative, formatClock, formatTime } = SL;
 
     const cards = new Map();      // camId -> { root, keeper, refs, frameAt, frameFresh }
 
@@ -84,8 +84,16 @@
 
         refs.footer = el("div.cam-footer");
 
+        // Last-two-events strip under the frame: the newest event at full
+        // strength with its actual clock time, the one before it subdued on
+        // a single line. Painted by paintEvents() from a throttled fetch.
+        refs.eventsEl = el("div.cam-events");
+
+        // The header row (dot + name) is only attached in grid/rail layouts;
+        // in the single/detail view the page header already carries the
+        // camera name and status, so the card starts at the frame.
         const root = el("div.cam-card", { dataset: { camId: cam.cam_id } },
-            [refs.header, refs.frame, refs.footer]);
+            [refs.frame, refs.eventsEl, refs.footer]);
 
         return { root, keeper, refs };
     }
@@ -151,6 +159,39 @@
         updateFrameClock(entry, cam, shouldStream);
         renderDetection(refs, cam);
         renderFooter(refs, cam);
+        maybeLoadEvents(entry, cam);
+    }
+
+    // ---------------------------------------------------------------
+    //  Last-two-events strip
+    // ---------------------------------------------------------------
+
+    const EVENTS_REFRESH_MS = 15_000;
+
+    function maybeLoadEvents(entry, cam) {
+        if (entry.eventsLoading) return;
+        if (entry.eventsAt && Date.now() - entry.eventsAt < EVENTS_REFRESH_MS) return;
+        entry.eventsLoading = true;
+        api.get(`/events?cam=${encodeURIComponent(cam.cam_id)}&limit=2`)
+            .then((items) => {
+                entry.eventsAt = Date.now();
+                paintEvents(entry.refs, Array.isArray(items) ? items : []);
+            })
+            .catch(() => { entry.eventsAt = Date.now(); })
+            .finally(() => { entry.eventsLoading = false; });
+    }
+
+    function paintEvents(refs, items) {
+        clear(refs.eventsEl);
+        items.slice(0, 2).forEach((event, i) => {
+            const description = event.description
+                || `${SL.capitalize(event.type || "event")} detected`;
+            const line = el(i === 0 ? "div.cam-event-line" : "div.cam-event-line.prev", [
+                el("span.cam-event-desc", { text: description }),
+                el("span.cam-event-when", { text: formatTime(event.started_at_ms) })
+            ]);
+            refs.eventsEl.appendChild(line);
+        });
     }
 
     /**
@@ -246,6 +287,10 @@
         refs.footer.appendChild(el("span", { text: bits.join(" · ") || "—" }));
         refs.footer.appendChild(el("span.spacer"));
 
+        // The Detect toggle lives in the footer now — the card header row
+        // that used to hold it is gone in the single-camera view.
+        refs.footer.appendChild(refs.detectionToggle);
+
         if (cam.connected) {
             refs.footer.appendChild(el("button.btn.btn-icon", {
                 title: cam.state === "on" ? "Turn the camera off" : "Turn the camera on",
@@ -297,6 +342,7 @@
     function renderSingle(container, cam) {
         const entry = ensureCard(cam);
         entry.root.onclick = null;
+        if (entry.refs.header.isConnected) entry.refs.header.remove();
         clear(container).appendChild(entry.root);
     }
 
@@ -306,6 +352,7 @@
             const entry = ensureCard(cam);
             entry.root.onclick = () => onSelect(cam.cam_id);
             entry.root.style.cursor = "pointer";
+            if (!entry.refs.header.isConnected) entry.root.prepend(entry.refs.header);
             grid.appendChild(entry.root);
         }
         clear(container).appendChild(grid);
@@ -320,6 +367,7 @@
             const entry = ensureCard(cam);
             entry.root.onclick = () => onSelect(cam.cam_id);
             entry.root.style.cursor = "pointer";
+            if (!entry.refs.header.isConnected) entry.root.prepend(entry.refs.header);
             rail.appendChild(entry.root);
         }
         if (rail.children.length) layout.appendChild(rail);
@@ -328,6 +376,7 @@
         const main = ensureCard(selected);
         main.root.onclick = null;
         main.root.style.cursor = "";
+        if (main.refs.header.isConnected) main.refs.header.remove();
         layout.appendChild(el("div.detail-main", [main.root]));
 
         clear(container).appendChild(layout);

@@ -148,6 +148,59 @@ class Detector {
         };
     }
 
+    /**
+     * Run one out-of-band inference over an arbitrary JPEG and resolve with
+     * its detections. Used by the clip-direction pass, which re-examines a
+     * finished event clip to work out which way the subject crossed.
+     *
+     * The motion gate is bypassed and the gate's reference signature is left
+     * untouched (the worker only reads or updates it when the gate is on),
+     * so an out-of-band job can't disturb the live tick loop beyond sharing
+     * the worker's time.
+     *
+     * @param {string} camId
+     * @param {Buffer} jpegBuffer
+     * @param {number} [confidence]  Defaults to the camera's configured threshold.
+     * @returns {Promise<Array>} detections (possibly empty)
+     */
+    async inferJpeg(camId, jpegBuffer, confidence) {
+        if (!this.worker || !this.workerReady) throw new Error("detector worker not ready");
+        const jobId = this.nextJobId;
+        this.nextJobId += 1;
+
+        const ab = new ArrayBuffer(jpegBuffer.byteLength);
+        new Uint8Array(ab).set(jpegBuffer);
+
+        const result = await new Promise((resolve, reject) => {
+            this.pendingJobs.set(jobId, { resolve, reject });
+            try {
+                this.worker.postMessage({
+                    kind: "infer",
+                    jobId,
+                    camId,
+                    frameSeq: -1,
+                    confidence: (typeof confidence === "number")
+                        ? confidence
+                        : this.settings.get("detection.confidence", camId),
+                    motionGate: false,
+                    motionThreshold: 0,
+                    force: true,
+                    // Clip frames are recorded published frames and the
+                    // direction pass compares its sightings within that same
+                    // space, so out-of-band jobs never take the processed
+                    // view even when the live path does.
+                    processedView: false,
+                    processedStrength: 0,
+                    jpeg: ab
+                }, [ab]);
+            } catch (err) {
+                this.pendingJobs.delete(jobId);
+                reject(err);
+            }
+        });
+        return result.detections || [];
+    }
+
     // ---- internals ----
 
     _spawnWorker() {
@@ -327,6 +380,8 @@ class Detector {
                     confidence: this.settings.get("detection.confidence", camId),
                     motionGate: this.settings.get("detection.motionGate", camId),
                     motionThreshold: this.settings.get("detection.motionThreshold", camId),
+                    processedView: !!this.settings.get("detection.useProcessedView", camId),
+                    processedStrength: this.settings.get("detection.processedStrength", camId),
                     force: this._shouldForce(camId, entry, now),
                     jpeg: ab
                 }, [ab]);

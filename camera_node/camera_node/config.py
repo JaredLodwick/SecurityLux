@@ -34,6 +34,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "resolution": [640, 480],
         "fps": 15,
         "jpeg_quality": 70,
+        # Adaptive streaming (see camera_node/motion.py): full `fps` while
+        # the scene is active, `idle_fps` while it is still. Keeps sustained
+        # WiFi traffic low, which the door camera's WiFi chip needs to stay
+        # stable. Set adaptive_streaming to False to always stream at `fps`.
+        "adaptive_streaming": True,
+        "idle_fps": 1.0,
+        # Cap on the send rate while the scene is active. Capture and
+        # motion detection still run at full `fps`; only what goes out
+        # over WiFi is capped, to cut sustained load on the WiFi path.
+        "active_fps": 6.0,
+        "motion_hold_seconds": 15.0,
+        "motion_threshold": 3.5,
+        "motion_area_percent": 1.0,
+        # Software auto-brightness (see camera_node/auto_brightness.py):
+        # a slow loop steers the hardware gamma control so the picture's
+        # average brightness stays near `auto_brightness_target` (0-255)
+        # as daylight changes. For cameras with no auto exposure of their
+        # own. Off by default.
+        "auto_brightness": False,
+        "auto_brightness_target": 115.0,
     },
     "pisugar": {
         "host": "127.0.0.1",
@@ -63,6 +83,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "zoom": 1.0,
         "panX": 0.0,
         "panY": 0.0,
+        "dewarp": False,
+        "dewarpStrength": 0.6,
     },
     "logging": {
         "level": "INFO",

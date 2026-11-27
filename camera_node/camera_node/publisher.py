@@ -39,8 +39,10 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from .camera import CameraConfig, CameraManager
+from .host import read_cpu_temp_c
 from .imaging import ImageSettings
 from .led import LedController
+from .motion import target_fps
 from .pisugar import PiSugarClient
 from .state import CameraState, StateValue
 
@@ -331,9 +333,25 @@ class Publisher:
             "/etc/sudoers.d/securitylux-camera-node for exactly that command."
         )
 
+    def _current_target_fps(self) -> float:
+        """The send rate adaptive streaming calls for right now."""
+        cfg = self.cam_cfg
+        # The active rate is capped below the capture rate: capture and
+        # motion scoring run at full `fps`, but sustained full-rate sends
+        # are what stress the WiFi path (see motion.py), so what goes out
+        # while the scene is active tops out at `active_fps`.
+        full = min(float(cfg.fps), float(cfg.active_fps))
+        if not cfg.adaptive_streaming:
+            return full
+        return target_fps(
+            self.camera.seconds_since_motion(),
+            full_fps=full,
+            idle_fps=float(cfg.idle_fps),
+            hold_seconds=float(cfg.motion_hold_seconds),
+        )
+
     async def _frame_loop(self, ws: "websockets.WebSocketClientProtocol") -> None:
         last_jpeg: Optional[bytes] = None
-        frame_interval = 1.0 / max(int(self.cam_cfg.fps), 1)
         while True:
             if self.state.get() != "on":
                 await asyncio.sleep(0.1)
@@ -344,7 +362,17 @@ class Publisher:
                 continue
             last_jpeg = jpeg
             await ws.send(jpeg)
-            await asyncio.sleep(frame_interval)
+            # Pace the next send by the adaptive rate. Sleep in short slices
+            # and re-check the rate as we go, so when motion starts during an
+            # idle stretch the stream ramps back to full rate within a slice
+            # instead of waiting out the whole idle interval.
+            interval = 1.0 / max(self._current_target_fps(), 0.1)
+            waited = 0.0
+            while waited < interval:
+                step = min(0.1, interval - waited)
+                await asyncio.sleep(step)
+                waited += step
+                interval = 1.0 / max(self._current_target_fps(), 0.1)
 
     async def _status_loop(self, ws: "websockets.WebSocketClientProtocol") -> None:
         while True:
@@ -366,9 +394,20 @@ class Publisher:
             "cam_id": self.cam_id,
             "state": local_state,
             "fps": int(self.cam_cfg.fps),
+            # The rate frames are actually being sent at right now, which is
+            # lower than `fps` while adaptive streaming sees a still scene.
+            "effective_fps": self._current_target_fps(),
             "resolution": self.camera.resolution_str,
             "battery_pct": battery_pct,
             "on_battery": on_battery,
+            # SoC temperature, so the hub can flag an overheating camera
+            # (a covered case in the sun can cook a Pi Zero 2 W past its
+            # 80C throttling point without anything else looking wrong).
+            "temp_c": read_cpu_temp_c(),
+            # Software auto-brightness loop state (null when the feature
+            # is off): the smoothed picture brightness it is steering, and
+            # the gamma it currently has the camera at.
+            "auto_brightness": self.camera.auto_brightness_state(),
             "camera_available": self.camera.is_available(),
             "led_available": self.led.available,
             # Uptime of this process, not the host. It's what tells you whether
@@ -394,6 +433,14 @@ def run_from_env() -> None:
         height=int(config["camera"]["resolution"][1]),
         fps=int(config["camera"]["fps"]),
         jpeg_quality=int(config["camera"]["jpeg_quality"]),
+        adaptive_streaming=bool(config["camera"]["adaptive_streaming"]),
+        idle_fps=float(config["camera"]["idle_fps"]),
+        active_fps=float(config["camera"]["active_fps"]),
+        motion_hold_seconds=float(config["camera"]["motion_hold_seconds"]),
+        motion_threshold=float(config["camera"]["motion_threshold"]),
+        motion_area_percent=float(config["camera"]["motion_area_percent"]),
+        auto_brightness=bool(config["camera"]["auto_brightness"]),
+        auto_brightness_target=float(config["camera"]["auto_brightness_target"]),
     )
     cam_id = str(config["camera"]["id"])
     state = CameraState(initial="off")

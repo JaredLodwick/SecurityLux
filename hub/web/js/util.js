@@ -17,12 +17,24 @@
 
     /**
      * el("div.foo", { onclick }, [children])
-     * Accepts a tag with optional .class suffixes, an attrs object, and
-     * children (nodes, strings, or nested arrays; null/false are skipped).
+     * Accepts a tag with optional .class and #id suffixes ("div#live-header"
+     * is a div with that id), an attrs object, and children (nodes, strings,
+     * or nested arrays; null/false are skipped). The suffixes must be peeled
+     * off before createElement: a "#" left in the tag name is not a valid
+     * element name, and browsers throw "The string contains invalid
+     * characters" - which once surfaced, misleadingly, as a hub error.
      */
     function el(spec, attrs, children) {
-        const [tag, ...classes] = String(spec).split(".");
+        const parts = String(spec).split(/(?=[.#])/);
+        const tag = parts[0] && !parts[0].startsWith(".") && !parts[0].startsWith("#")
+            ? parts.shift()
+            : "div";
         const node = document.createElement(tag || "div");
+        const classes = [];
+        for (const part of parts) {
+            if (part.startsWith("#")) node.id = part.slice(1);
+            else if (part.startsWith(".")) classes.push(part.slice(1));
+        }
         if (classes.length) node.className = classes.join(" ");
 
         if (attrs && typeof attrs === "object" && !Array.isArray(attrs) && !(attrs instanceof Node)) {

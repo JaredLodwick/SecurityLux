@@ -38,6 +38,32 @@
  * back. The timeline then shows a real gap, which is itself worth knowing:
  * "there is no footage here" is very different from "nothing happened here".
  *
+ * The grace is long — 45 seconds — because the hiccups turned out to be long.
+ * Correlating the stall log against the frame-age watcher (2026-11-26) showed
+ * the door camera's WiFi routinely swallows 10-40 seconds of frames at its
+ * 1 fps idle rate while the hub stays perfectly healthy; at the old 10-second
+ * grace that was ~150 stall-stops a day, each shredding the reel. The cost of
+ * the longer grace is bounded and accepted: a camera that truly dies leaves
+ * up to 45 seconds of frozen frame at the end of its last segment before the
+ * honest gap begins.
+ *
+ * A stall is not a disconnect, though: the camera can stop sending and then
+ * recover entirely on its own, socket still open, while the hub's only
+ * restart triggers were connect/disconnect events that never fire. That is
+ * how this recorder once stayed dead for eleven hours behind a healthy,
+ * event-recording camera (2026-11-25, stall at 02:11, found by the timeline
+ * gap that evening). So a stall-stop schedules its own re-check: after
+ * `STALL_RESTART_DELAY_MS` the recorder re-syncs, and if the camera is
+ * connected and frames are fresh again it resumes; if the camera truly went
+ * away, the sync gate leaves it stopped.
+ *
+ * As a final backstop, a watchdog (`_watchdog`) covers the paths where no
+ * restart is pending at all — an exit-handler edge, a sync() that stopped
+ * the reel during a transient state flip nobody re-synced. If the recorder
+ * has been stopped for over `WATCHDOG_STOPPED_MS` while its camera is
+ * connected and producing fresh frames, the watchdog restarts it and logs
+ * distinctly, so a silent dead reel cannot persist unnoticed again.
+ *
  * ============================================================================
  *  Cost
  * ============================================================================
@@ -58,8 +84,14 @@ const { expandHome } = require("./store");
 /** Sub-directory of clipsRoot holding the reel, kept apart from event clips. */
 const CONTINUOUS_DIR = "continuous";
 
-/** Silence beyond this ends the segment rather than recording a frozen image. */
-const DROPOUT_GRACE_MS = 10_000;
+/**
+ * Silence beyond this ends the segment rather than recording a frozen image.
+ *
+ * 45s, raised from 10s on the 2026-11-26 correlation evidence: the door
+ * camera's WiFi micro-wedges routinely eat 10-40s of frames, and every one
+ * past the old grace cost a stall-stop plus a restart hole. See the header.
+ */
+const DROPOUT_GRACE_MS = 45_000;
 
 /** How often finished segments are indexed into the database. */
 const INDEX_INTERVAL_MS = 30_000;
@@ -74,7 +106,27 @@ const MAX_CATCHUP_SECONDS = 2;
 /** Backoff after ffmpeg dies unexpectedly. */
 const RESTART_DELAY_MS = 5_000;
 
+/**
+ * Backoff before re-checking after a stall-stop. Longer than the ffmpeg
+ * backoff: the camera needs time to actually recover, and while it is still
+ * stalled each retry costs a brief ffmpeg spawn, so don't spin. 10s (was
+ * 30s): with the dropout grace at 45s most wedges never reach a stall-stop,
+ * so the stops that do happen are real outages and should cost less.
+ */
+const STALL_RESTART_DELAY_MS = 10_000;
+
 const STOP_GRACE_MS = 8_000;
+
+/** How often the watchdog checks for a recorder that should be running. */
+const WATCHDOG_INTERVAL_MS = 15_000;
+
+/**
+ * How long the recorder may sit stopped — camera connected, frames fresh,
+ * no restart already pending — before the watchdog restarts it. Deliberately
+ * far longer than every normal recovery path, so the watchdog only ever
+ * fires when those paths have demonstrably failed to.
+ */
+const WATCHDOG_STOPPED_MS = 120_000;
 
 /**
  * `<clipsRoot>/continuous/<camId>/<YYYY-MM-DD_HH-MM-SS>.mp4`
@@ -124,6 +176,46 @@ class ContinuousRecorder {
         this._exitPromise = null;
         this._lastJpeg = null;
         this._pumpStartedAt = 0;
+
+        // Watchdog state: when the recorder last became stopped (null while
+        // running). The watchdog interval lives as long as the recorder —
+        // one per camera for the hub's lifetime — and is unref'd so it can
+        // never hold the process open on its own.
+        this._stoppedSince = null;
+        this._watchdogTimer = setInterval(() => {
+            try { this._watchdog(); } catch (_) { /* a watchdog must not throw */ }
+        }, WATCHDOG_INTERVAL_MS);
+        this._watchdogTimer.unref?.();
+    }
+
+    /** Note the moment the recorder became stopped (first transition wins). */
+    _markStopped() {
+        if (this._stoppedSince === null) this._stoppedSince = Date.now();
+    }
+
+    /**
+     * Backstop recovery. Every normal stop path schedules its own restart;
+     * this covers the residue — stops where no restart is pending and none
+     * will ever be scheduled. Fires only when the recorder demonstrably
+     * should be running: enabled, camera connected and on, frames fresh
+     * (a still-stalled camera belongs to the stall-retry path, not here),
+     * and stopped for longer than WATCHDOG_STOPPED_MS.
+     */
+    _watchdog() {
+        if (this.running) { this._stoppedSince = null; return; }
+        if (this._restartTimer) return;
+        if (this._stoppedSince === null) { this._markStopped(); return; }
+        if (Date.now() - this._stoppedSince < WATCHDOG_STOPPED_MS) return;
+        if (!this.enabled || !this.cam.connected || this.cam.desiredState !== "on") return;
+        if (Date.now() - (this.cam.lastJpegAt || 0) > DROPOUT_GRACE_MS) return;
+
+        this.log.warn(
+            `[hub] continuous(${this.camId}) watchdog: recorder stopped for ` +
+            `${Math.round((Date.now() - this._stoppedSince) / 1000)}s with a connected, ` +
+            "frame-producing camera and no restart pending; restarting"
+        );
+        this._stoppedSince = null;
+        this.sync();
     }
 
     // ------------------------------------------------------------------
@@ -168,11 +260,17 @@ class ContinuousRecorder {
         }
 
         this.running = true;
+        this._stoppedSince = null;
         this.startedAt = Date.now();
         // Frame accounting is relative to this instant — see `_pump`.
         this._pumpStartedAt = Date.now();
         this.framesWritten = 0;
-        this.lastRealFrameAt = Date.now();
+        // Seed from the camera's own last-frame time, not from now: after
+        // a stall-restart the camera may STILL be stalled, and claiming
+        // its last frame just arrived would record ten seconds of repeats
+        // before the next stall-stop — fabricated footage. With the true
+        // age, the pump's stall check fires before anything is written.
+        this.lastRealFrameAt = this.cam.lastJpegAt || Date.now();
         this.lastError = null;
 
         // A missing ffmpeg binary does NOT throw from spawn — it arrives as an
@@ -183,12 +281,19 @@ class ContinuousRecorder {
                 : `ffmpeg failed to start: ${err.message}`;
             this.log.error(`[hub] continuous(${this.camId}): ${this.lastError}`);
             this.running = false;
+            this._markStopped();
             this.proc = null;
         });
 
         this.proc.stderr.setEncoding("utf8");
         this.proc.stderr.on("data", (chunk) => {
             for (const line of String(chunk).split(/\r?\n/)) {
+                // A start that is stopped before its first frame makes the
+                // segment muxer report the *unexpanded* strftime pattern as
+                // the file it could not open. That is a symptom of the stall
+                // that caused the stop, not an error in its own right — the
+                // stall is already logged — so keep it out of the journal.
+                if (line.includes("%Y-%m-%d")) continue;
                 if (/error|invalid|failed|cannot|no such/i.test(line)) {
                     this.log.warn(`[hub] continuous(${this.camId}) ffmpeg: ${line.trim()}`);
                 }
@@ -200,12 +305,14 @@ class ContinuousRecorder {
                 this.log.warn(`[hub] continuous(${this.camId}) stdin: ${err.message}`);
             }
             this.running = false;
+            this._markStopped();
         });
 
         this._exitPromise = new Promise((resolve) => {
             this.proc.once("exit", (code, signal) => {
                 const wasRunning = this.running;
                 this.running = false;
+                this._markStopped();
                 this.proc = null;
                 resolve({ code, signal });
                 // An unexpected death should not silently stop recording
@@ -237,6 +344,7 @@ class ContinuousRecorder {
 
         const proc = this.proc;
         this.running = false;
+        this._markStopped();
         if (!proc) {
             await this.indexSegments({ includeLatest: true });
             return;
@@ -286,12 +394,12 @@ class ContinuousRecorder {
         };
     }
 
-    _scheduleRestart() {
+    _scheduleRestart(delayMs = RESTART_DELAY_MS) {
         if (this._restartTimer) return;
         this._restartTimer = setTimeout(() => {
             this._restartTimer = null;
             this.sync();
-        }, RESTART_DELAY_MS);
+        }, delayMs);
         this._restartTimer.unref?.();
     }
 
@@ -333,18 +441,27 @@ class ContinuousRecorder {
         if (haveNewFrame) {
             this._lastJpeg = cam.lastJpeg;
             this.lastFrameSeq = cam.frameSeq;
-            this.lastRealFrameAt = now;
+            // The frame's age is when the CAMERA received it, not when this
+            // recorder happened to notice it: a (re)starting recorder adopts
+            // whatever frame the camera is holding, and a held frame from a
+            // stalled camera is old even though it is new to the recorder.
+            this.lastRealFrameAt = cam.lastJpegAt || now;
         }
 
         const silentFor = now - this.lastRealFrameAt;
         if (silentFor > DROPOUT_GRACE_MS) {
             // Long dropout. End the segment rather than recording a frozen
             // image for hours; the timeline should show an honest gap.
+            // Then schedule a re-check: a stall is not a disconnect, and
+            // nothing else will ever call sync() if the camera recovers
+            // behind its still-open socket (see the header's Gaps note).
             this.log.info(
                 `[hub] continuous(${this.camId}): no frames for ${Math.round(silentFor / 1000)}s, ` +
                 "ending segment"
             );
-            this.stop("camera stopped sending").catch(() => { /* logged inside */ });
+            this.stop("camera stopped sending")
+                .then(() => this._scheduleRestart(STALL_RESTART_DELAY_MS))
+                .catch(() => { /* logged inside */ });
             return;
         }
 
@@ -363,6 +480,11 @@ class ContinuousRecorder {
                 } catch (err) {
                     this.log.warn(`[hub] continuous(${this.camId}) write failed: ${err.message}`);
                     this.running = false;
+                    this._markStopped();
+                    // The exit handler may never see this as an unexpected
+                    // death (running is already false by the time ffmpeg
+                    // exits), so schedule the recovery here too.
+                    this._scheduleRestart();
                     return;
                 }
             }
@@ -599,5 +721,7 @@ module.exports = {
     parseSegmentStart,
     listSegments,
     CONTINUOUS_DIR,
-    DROPOUT_GRACE_MS
+    DROPOUT_GRACE_MS,
+    STALL_RESTART_DELAY_MS,
+    WATCHDOG_STOPPED_MS
 };

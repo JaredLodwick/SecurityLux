@@ -14,10 +14,15 @@
  * ============================================================================
  *
  *   0  idle        off, or a dim nightlight if configured
- *   1  passing     one cool sweep along the strip, then fade — "seen you"
- *   2  present     slow warm breathe — "someone is here"
- *   3  dwelling    faster amber pulse — "someone is still here"
- *   4  loitering   amber/red chase — "someone has been here a while"
+ *   1  passing     warm white sweep along the strip, running with the
+ *                  person's direction of travel — "seen you"
+ *   2  present     pre-flash in soft warm white — "someone just arrived"
+ *   3  dwelling    pre-flash in orange — "someone is still here"
+ *   4  loitering   pre-flash in intense red — "someone has been here a while"
+ *
+ * Stages 2-4 share one animation - the pre-flash copied from the original
+ * Chronos LEDService (overlapping fade-in from the centre out), looped -
+ * and escalate by colour alone, per Jared's design (2026-11-16).
  *
  * The stages map 1:1 onto the behaviour classifier in tracker.js, so the light
  * and the event description can never disagree about what is happening.
@@ -44,30 +49,30 @@ const STAGES = {
     1: {
         name: "passing",
         pattern: "sweep",
-        color: [90, 190, 255],      // cool blue-white: noticed, not alarmed
+        color: [255, 224, 178],     // same warm white as the present level
         intensity: 0.5,
         periodMs: 1400
     },
     2: {
         name: "present",
-        pattern: "breathe",
-        color: [255, 200, 140],     // warm white: welcoming
+        pattern: "pre_flash",
+        color: [255, 224, 178],     // soft warm white: just starting
         intensity: 0.65,
-        periodMs: 2600
+        periodMs: 1600              // the 0.45s pass, hold, fade, rest
     },
     3: {
         name: "dwelling",
-        pattern: "pulse",
-        color: [255, 160, 40],      // amber: attention
+        pattern: "pre_flash",
+        color: [255, 115, 10],      // orange, a touch more yellow: medium
         intensity: 0.85,
-        periodMs: 1100
+        periodMs: 1600
     },
     4: {
         name: "loitering",
-        pattern: "chase",
-        color: [255, 70, 20],       // deep amber-red: alert
+        pattern: "pre_flash",
+        color: [255, 20, 0],        // intense red: loitering a long time
         intensity: 1,
-        periodMs: 650
+        periodMs: 1600
     }
 };
 
@@ -118,7 +123,7 @@ function buildLedCommand(stage, opts = {}) {
     return {
         type: "led",
         stage: clamped,
-        pattern: base.pattern,
+        pattern: opts.illuminate ? base.pattern : (opts.pattern || base.pattern),
         name: base.name,
         color: base.color,
         brightness: round3(base.intensity * brightnessCap),
@@ -167,16 +172,26 @@ function sendStage(hub, camId, stage, opts) {
     }
     if (!cam.connected) return { ok: false, error: `camera "${camId}" is not connected` };
 
+    // The passing stage sweeps against the person's direction of
+    // travel (Jared's design, 2026-11-16, flipped at his direction
+    // after an eye check at the door): walking left-to-right in the
+    // frame runs the comet top-to-bottom ("sweep_down"), right-to-left
+    // runs it bottom-to-top (the plain "sweep" - pixel 0 is the bottom
+    // of the mounted strip, confirmed by eye).
+    const pattern = (opts && opts.pattern)
+        || (stage === 1 && opts && opts.direction === "right" ? "sweep_down" : undefined);
+
     const msg = buildLedCommand(stage, {
         brightness: hub.settings.get("led.brightness", camId),
         idleGlow: hub.settings.get("led.idleGlow", camId),
         illuminate: shouldIlluminate(hub, camId, stage),
+        pattern,
         ttlMs: opts && opts.ttlMs !== undefined ? opts.ttlMs : DEFAULT_TTL_MS,
         test: opts && opts.test
     });
 
     const sent = hub.sendCommand(cam, msg);
-    if (sent) hub._ledState.set(camId, { stage, sentAt: Date.now(), ttlMs: msg.ttlMs });
+    if (sent) hub._ledState.set(camId, { stage, pattern: msg.pattern, sentAt: Date.now(), ttlMs: msg.ttlMs });
     return sent ? { ok: true } : { ok: false, error: "failed to send LED command" };
 }
 
@@ -219,7 +234,7 @@ function startRefresh(hub, tickMs) {
         for (const [camId, state] of hub._ledState) {
             if (!state.stage || !state.ttlMs) continue;
             if (now - state.sentAt < refreshIntervalFor(state.ttlMs)) continue;
-            sendStage(hub, camId, state.stage, {});
+            sendStage(hub, camId, state.stage, { pattern: state.pattern });
         }
     }, tickMs);
     timer.unref?.();

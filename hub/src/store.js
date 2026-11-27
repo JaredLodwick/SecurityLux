@@ -326,6 +326,13 @@ class Store {
         return info.changes === 1;
     }
 
+    /** Replace a row's stored track summary (the clip-direction pass). */
+    setTrack(id, track) {
+        const info = this.db.prepare("UPDATE events SET track_json = ? WHERE id = ?")
+            .run(track ? JSON.stringify(track) : null, id);
+        return info.changes === 1;
+    }
+
     /** Rewrite a description after zones or scene guidance changed. */
     setDescription(id, description) {
         const info = this.db.prepare("UPDATE events SET description = ? WHERE id = ?")

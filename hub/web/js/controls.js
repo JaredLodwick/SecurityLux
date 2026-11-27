@@ -9,7 +9,7 @@
  *
  * Two kinds of adjustment, shown together but labelled apart:
  *
- *   Framing   rotation, mirroring, digital zoom and pan. Applied in software on
+ *   Framing   rotation, mirroring, digital zoom and pan, fisheye dewarp. Applied in software on
  *             the camera, before the JPEG encode.
  *   Image     brightness, contrast, exposure and friends. Applied by the
  *             camera's own driver (V4L2), so they cost no CPU at all.
@@ -367,6 +367,30 @@
                         key: "panY", value: Number(image.panY) || 0, min: -1, max: 1, step: 0.05,
                         format: (v) => Number(v).toFixed(2),
                         onInput: (v) => { pending.image.panY = v; scheduleCommit(); }
+                    })
+                }));
+            }
+
+            section.appendChild(row({
+                label: "Dewarp",
+                help: "Flatten a fisheye / peephole lens",
+                control: toggleSwitch("dewarp", !!image.dewarp, (v) => {
+                    pending.image.dewarp = v;
+                    scheduleCommit();
+                })
+            }));
+
+            // Strength does nothing while dewarp is off, so only offer it
+            // when it's on - same reasoning as pan at 1x zoom.
+            if (image.dewarp) {
+                section.appendChild(row({
+                    label: "Dewarp strength",
+                    control: slider({
+                        key: "dewarpStrength",
+                        value: image.dewarpStrength !== undefined ? Number(image.dewarpStrength) : 0.6,
+                        min: 0, max: 1, step: 0.05,
+                        format: (v) => `${Math.round(Number(v) * 100)}%`,
+                        onInput: (v) => { pending.image.dewarpStrength = v; scheduleCommit(); }
                     })
                 }));
             }

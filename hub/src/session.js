@@ -47,12 +47,14 @@ class SessionManager {
      * @param {object} [opts.storage]               StorageManager; gates recording when disk is low.
      * @param {Function} [opts.onBehaviorChange]    `(camId, state)` — drives the door light.
      * @param {Function} [opts.onEventFinalized]    `(event)` — drives the webhook.
+     * @param {Function} [opts.onClipFinalized]     `(rowId)` — the clip file is
+     *   complete on disk (post-roll done); drives the clip-direction pass.
      * @param {object} [opts.logger]
      * @param {Function} [opts.now]                 Time source override (tests).
      */
     constructor({
         store, settings, clipsRoot, recorderFactory, getCam, getZones,
-        storage, onBehaviorChange, onEventFinalized, logger, now
+        storage, onBehaviorChange, onEventFinalized, onClipFinalized, logger, now
     }) {
         if (!store) throw new Error("SessionManager: store is required");
         if (!settings) throw new Error("SessionManager: settings is required");
@@ -68,6 +70,7 @@ class SessionManager {
         this.storage = storage || null;
         this.onBehaviorChange = onBehaviorChange || (() => {});
         this.onEventFinalized = onEventFinalized || (() => {});
+        this.onClipFinalized = onClipFinalized || (() => {});
         this.log = logger || console;
         this.now = now || Date.now;
 
@@ -206,6 +209,7 @@ class SessionManager {
         const next = {
             stage,
             behavior: state ? state.behavior : "idle",
+            direction: state ? state.direction : null,
             personCount: personCount || 0,
             at: this.now()
         };
@@ -392,7 +396,15 @@ class SessionManager {
         // the clip's true byte size gets patched in when ffmpeg finishes.
         if (sess.recorder) {
             sess.recorder.beginPostRoll()
-                .then((res) => this._afterClip(sess.rowId, res))
+                .then(async (res) => {
+                    await this._afterClip(sess.rowId, res);
+                    // Only now is the clip a complete file on disk - the
+                    // moment anything that wants to re-read it (the
+                    // clip-direction pass) can safely do so.
+                    if (sess.rowId) {
+                        try { this.onClipFinalized(sess.rowId); } catch (_) { /* non-fatal */ }
+                    }
+                })
                 .catch((err) => this.log.warn(`[hub] post-roll failed: ${err && err.message}`));
         }
 

@@ -343,6 +343,13 @@ function classifyTrack(track, thresholds, asOf) {
 function directionOf(track) {
     const dx = track.lastAnchor.x - track.firstAnchor.x;
     const dy = track.lastAnchor.y - track.firstAnchor.y;
+    // Strongly horizontal travel reads clearly even over a short distance.
+    // A passerby caught for only two ticks may move less than the general
+    // dead-zone below, but if nearly all of that movement is sideways there
+    // is little else it could be.
+    if (Math.abs(dx) >= 0.07 && Math.abs(dx) >= 2 * Math.abs(dy)) {
+        return dx > 0 ? "right" : "left";
+    }
     if (Math.abs(dx) < 0.12 && Math.abs(dy) < 0.12) return null;
     if (Math.abs(dx) >= Math.abs(dy)) return dx > 0 ? "right" : "left";
     // Larger y is lower in the frame, which is nearer the camera.

@@ -6,7 +6,7 @@
  * Two distinct things, deliberately handled together because the control panel
  * edits them as one:
  *
- *   Framing   rotation, mirroring, digital zoom and pan. Schema-backed settings
+ *   Framing   rotation, mirroring, digital zoom and pan, fisheye dewarp. Schema-backed settings
  *             (`image.*`), applied in software on the camera before the JPEG
  *             encode.
  *   Hardware  brightness, contrast, exposure and so on. V4L2 controls applied
@@ -34,7 +34,9 @@ function imageConfigFor(hub, camId) {
         flipVertical: hub.settings.get("image.flipVertical", camId),
         zoom: hub.settings.get("image.zoom", camId),
         panX: hub.settings.get("image.panX", camId),
-        panY: hub.settings.get("image.panY", camId)
+        panY: hub.settings.get("image.panY", camId),
+        dewarp: hub.settings.get("image.dewarp", camId),
+        dewarpStrength: hub.settings.get("image.dewarpStrength", camId)
     };
 }
 

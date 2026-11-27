@@ -48,6 +48,22 @@ const DIRECTION_PHRASE = {
 };
 
 /**
+ * How a pass-by reads in plain terms. A door camera's whole job is the
+ * threshold of the house, so travel across the frame translates to coming
+ * in / going out (Jared's definitions, 2026-11-24: moving right to left
+ * across the picture is going out, left to right is coming in).
+ *
+ * Coordinates here are the corrected image the viewer sees - rotation and
+ * mirroring are applied on the camera before the detector ever sees a
+ * frame - so frame-left is the viewer's left and no flip is needed.
+ */
+function travelPhrase(direction) {
+    if (direction === "left") return "going out";
+    if (direction === "right") return "coming in";
+    return null;
+}
+
+/**
  * @param {object} input
  * @param {string} input.camId
  * @param {string} [input.friendlyName]      Camera display name.
@@ -147,10 +163,12 @@ function corePhrase({ subject, plural, behavior, visits, place, direction, durat
 
     switch (behavior) {
         case "passing": {
+            const travel = travelPhrase(direction);
             if (first) {
                 const verbs = ZONE_VERBS[first.kind] || ZONE_VERBS.area;
-                return `${subject} walked ${verbs.pass} ${the(first.name)}`;
+                return `${subject} walked ${verbs.pass} ${the(first.name)}${travel ? `, ${travel}` : ""}`;
             }
+            if (travel) return `${subject} passed by ${the(place)} ${travel}`;
             const dir = direction ? ` ${DIRECTION_PHRASE[direction]}` : "";
             return `${subject} passed by ${the(place)}${dir}`;
         }
@@ -251,9 +269,24 @@ function describeOffline({ camId, friendlyName, downForMs }) {
     return finish(`${place} stopped reporting ${duration} ago`);
 }
 
+/**
+ * The whole sentence for a door event: the zone's own name carries it.
+ *
+ * A zone already called "... door" keeps its name ("The front door
+ * opened."); any other door zone gains the word ("The trash room door
+ * opened."). How long it stayed open lives in the row's duration, so the
+ * sentence itself stays one clean fact.
+ */
+function describeDoorOpen({ zoneName }) {
+    const name = String(zoneName || "").trim() || "door";
+    const subject = /\bdoor$/i.test(name) ? the(name) : `${the(name)} door`;
+    return finish(`${subject} opened`);
+}
+
 module.exports = {
     describeEvent,
     describeOffline,
+    describeDoorOpen,
     formatDuration,
     dedupeVisits,
     timeQualifier,

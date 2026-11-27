@@ -25,8 +25,10 @@ import cv2  # type: ignore[import-untyped]
 import numpy as np
 
 from . import imaging
+from .auto_brightness import AutoBrightness
 from .controls import CameraControls
 from .imaging import ImageSettings
+from .motion import MotionDetector
 from .state import CameraState, StateValue
 
 log = logging.getLogger(__name__)
@@ -39,6 +41,31 @@ class CameraConfig:
     height: int = 480
     fps: int = 15
     jpeg_quality: int = 70
+    # Adaptive streaming: while the scene is still, the publisher drops to
+    # `idle_fps` instead of pushing full-rate frames of an empty doorway.
+    # Sustained full-rate traffic is what trips the WiFi chip's kernel bug
+    # (see motion.py), so this is a stability feature, not just bandwidth.
+    adaptive_streaming: bool = True
+    idle_fps: float = 1.0
+    # Cap on the publisher's send rate while the scene is active. Capture
+    # and motion scoring still run at full `fps` on every frame, so
+    # detection speed is unchanged; only the WiFi send load drops.
+    active_fps: float = 6.0
+    # Keep streaming at full rate this long after the last motion, so the
+    # tail of an event stays smooth.
+    motion_hold_seconds: float = 15.0
+    # Frame-difference score (0-255 mean) at which a frame counts as motion.
+    motion_threshold: float = 3.5
+    # Or: percentage of the frame that must change strongly in one step for
+    # the frame to count as motion. Catches someone just entering at the
+    # frame's edge, whose whole-frame average is still low.
+    motion_area_percent: float = 1.0
+    # Software auto-brightness (see auto_brightness.py): a slow loop that
+    # steers the hardware gamma control toward `auto_brightness_target`
+    # mean frame brightness. For cameras like the door camera that expose
+    # no auto exposure of their own. Off by default.
+    auto_brightness: bool = False
+    auto_brightness_target: float = 115.0
 
 
 # How often to re-log while the device is stuck (so a wedged webcam doesn't
@@ -93,6 +120,40 @@ class CameraManager:
         # without v4l2-ctl simply reports no controls.
         self._controls = CameraControls(cfg.device)
 
+        # Motion detection for adaptive streaming rates (see motion.py). Fed
+        # every raw captured frame by the capture loop; the publisher reads
+        # `seconds_since_motion()` to choose its send rate. None when adaptive
+        # streaming is disabled in config.
+        self._motion: Optional[MotionDetector] = (
+            MotionDetector(
+                threshold=cfg.motion_threshold,
+                area_percent=cfg.motion_area_percent,
+            )
+            if cfg.adaptive_streaming
+            else None
+        )
+
+        # Software auto-brightness (see auto_brightness.py). Fed every
+        # processed frame by the capture loop - the framed picture the
+        # hub and the viewer actually get, NOT the raw frame: the raw
+        # fisheye's dark periphery averages far below the zoomed-in view,
+        # so metering raw held gamma dozens of points too high in sun
+        # and fogged the delivered picture (diagnosed 2026-11-25). Its
+        # control thread steers the hardware gamma. When it adjusts, it
+        # asks for the motion baseline to be reset (a gamma step shifts
+        # every pixel at once, which the differencer would read as
+        # motion) - the capture loop performs the reset between frames.
+        self._motion_reset_event = threading.Event()
+        self._auto_brightness: Optional[AutoBrightness] = (
+            AutoBrightness(
+                self._controls,
+                target=cfg.auto_brightness_target,
+                on_adjusted=self._motion_reset_event.set,
+            )
+            if cfg.auto_brightness
+            else None
+        )
+
         # Hook state transitions so the hardware is released when feed goes off
         # and re-opened when it goes back on.
         state.on_change(self._on_state_change)
@@ -123,6 +184,22 @@ class CameraManager:
     def is_available(self) -> bool:
         """True if the capture thread is running (real or mock)."""
         return self._thread is not None and self._thread.is_alive()
+
+    def auto_brightness_state(self) -> Optional[dict]:
+        """Auto-brightness snapshot for the status payload; None when off."""
+        if self._auto_brightness is None:
+            return None
+        return self._auto_brightness.state()
+
+    def seconds_since_motion(self) -> float:
+        """Seconds since the capture loop last saw motion.
+
+        Returns 0.0 when adaptive streaming is off (no detector), which the
+        publisher's rate choice reads as "always active" - full rate.
+        """
+        if self._motion is None:
+            return 0.0
+        return self._motion.seconds_since_motion()
 
     def using_mock(self) -> bool:
         return self._using_mock
@@ -188,8 +265,12 @@ class CameraManager:
             target=self._capture_loop, name="camera-node-capture", daemon=True
         )
         self._thread.start()
+        if self._auto_brightness is not None:
+            self._auto_brightness.start()
 
     def _stop_capture(self) -> None:
+        if self._auto_brightness is not None:
+            self._auto_brightness.stop()
         self._stop_event.set()
         thread = self._thread
         if thread is not None:
@@ -250,6 +331,21 @@ class CameraManager:
 
                 last_frame_at = loop_start
 
+                # Motion scoring runs on the raw frame, before adjustments,
+                # so framing settings never change sensitivity. Cheap: a
+                # 64x48 grayscale diff per frame.
+                if self._motion is not None:
+                    if self._motion_reset_event.is_set():
+                        # The auto-brightness loop just stepped gamma; the
+                        # global shift is not motion. Re-baseline instead of
+                        # scoring this frame against the pre-step one.
+                        self._motion.reset()
+                        self._motion_reset_event.clear()
+                    try:
+                        self._motion.observe(frame)
+                    except Exception:
+                        log.exception("Motion scoring failed; continuing")
+
                 # Adjustments happen here, before the encode, so the live feed,
                 # the hub's recordings, and the detector all see the same
                 # corrected image. `apply` short-circuits when nothing is set,
@@ -262,6 +358,15 @@ class CameraManager:
                 # printout, and no further attempt to recover.
                 try:
                     frame = imaging.apply(frame, self._image)
+                    # Brightness sampling for the auto-brightness loop,
+                    # on the framed frame: this is the picture whose
+                    # brightness the loop is responsible for (see the
+                    # constructor note on why raw metering misled it).
+                    if self._auto_brightness is not None:
+                        try:
+                            self._auto_brightness.observe(frame)
+                        except Exception:
+                            log.exception("Brightness sampling failed; continuing")
                     ok, buf = cv2.imencode(
                         ".jpg",
                         frame,

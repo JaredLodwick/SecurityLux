@@ -1,11 +1,21 @@
 .mmm-securitylux-display {
 	color: #ddd;
 	font-family: inherit;
-	text-align: right;
+	text-align: left;
 }
 
 .mmm-securitylux-display.hidden-when-off {
 	display: none;
+}
+
+/* --- Header row: camera name left, state cluster right. --- */
+
+.mmm-securitylux-display .securitylux-header {
+	display: flex;
+	justify-content: space-between;
+	align-items: baseline;
+	gap: 8px;
+	margin-bottom: 4px;
 }
 
 .mmm-securitylux-display .securitylux-title {
@@ -13,7 +23,7 @@
 	letter-spacing: 0.08em;
 	text-transform: uppercase;
 	color: #999;
-	margin-bottom: 4px;
+	text-align: left;
 }
 
 .mmm-securitylux-display .securitylux-frame {
@@ -41,6 +51,34 @@
 	height: 100%;
 	object-fit: cover;
 	display: block;
+}
+
+/* --- Event-clip replay, swapped into the frame in place of the live feed. --- */
+
+.mmm-securitylux-display .securitylux-replay-wrap {
+	width: 100%;
+	height: 100%;
+}
+
+.mmm-securitylux-display .securitylux-replay {
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	display: block;
+	background: #000;
+}
+
+.mmm-securitylux-display .securitylux-replay-chip {
+	position: absolute;
+	top: 8px;
+	left: 8px;
+	background: rgba(0, 0, 0, 0.65);
+	color: #ffd9a0;
+	font-size: 0.65em;
+	letter-spacing: 0.06em;
+	padding: 2px 7px;
+	border-radius: 3px;
+	pointer-events: none;
 }
 
 .mmm-securitylux-display .securitylux-placeholder {
@@ -93,7 +131,9 @@
 	justify-content: space-between;
 	align-items: center;
 	gap: 8px;
-	font-size: 0.7em;
+	/* Matches the most recent event's timestamp size (Jared, 2026-11-16):
+	   the event row is 0.72em and its time is 0.9em of that = 0.648em. */
+	font-size: 0.648em;
 	color: #999;
 	margin-top: 6px;
 	letter-spacing: 0.04em;
@@ -111,6 +151,9 @@
 	display: inline-flex;
 	gap: 8px;
 	align-items: center;
+	/* State (ON/OFF) and battery labels at the most recent event's
+	   timestamp size: 0.72em row x 0.9em time = 0.648em (Jared, 2026-11-16). */
+	font-size: 0.648em;
 }
 
 .mmm-securitylux-display .securitylux-state {
@@ -123,6 +166,18 @@
 
 .mmm-securitylux-display .securitylux-battery {
 	color: #bbb;
+}
+
+/* Hub alerts in the status cluster: amber for power states, hot
+   orange-red for overheating. Weight makes them read as flags next to
+   the quiet ON / battery labels. */
+.mmm-securitylux-display .securitylux-alert {
+	color: #e8a33d;
+	font-weight: 600;
+}
+
+.mmm-securitylux-display .securitylux-alert-hot {
+	color: #ff7a66;
 }
 
 .mmm-securitylux-display .securitylux-event-chip {
@@ -159,27 +214,71 @@
 }
 
 .mmm-securitylux-display .securitylux-last-event-body {
+	/* One line for every event: time on the left, text on the right. */
+	display: flex;
+	gap: 6px;
+	align-items: baseline;
+	white-space: nowrap;
+	overflow: hidden;
 	min-width: 0;
+	flex: 1 1 auto;
 }
 
 .mmm-securitylux-display .securitylux-last-event-text {
 	color: #ddd;
-	/* Two lines then ellipsis — a mirror is read at a glance, and a
+	/* One line then ellipsis — a mirror is read at a glance, and a
 	   description that reflows the layout is worse than one that truncates. */
-	display: -webkit-box;
-	-webkit-line-clamp: 2;
-	-webkit-box-orient: vertical;
+	display: block;
 	overflow: hidden;
+	text-overflow: ellipsis;
+	min-width: 0;
 }
 
 .mmm-securitylux-display .securitylux-last-event-time {
 	color: #777;
 	font-size: 0.9em;
-	margin-top: 1px;
+	flex-shrink: 0;
 }
 
 .mmm-securitylux-display .securitylux-last-event-alert .securitylux-last-event-text {
 	color: #e0b24c;
+}
+
+/* --- Previous events (2nd and 3rd most recent): same one-line layout, subdued. --- */
+
+.mmm-securitylux-display .securitylux-last-event.prev {
+	opacity: 0.55;
+	font-size: 0.66em;
+	margin-top: 3px;
+}
+
+/* --- Recording dot: blinks only while frames are actually arriving. --- */
+
+.mmm-securitylux-display .securitylux-rec {
+	position: absolute;
+	top: 8px;
+	right: 8px;
+	width: 10px;
+	height: 10px;
+	border-radius: 50%;
+	background: #f33;
+	box-shadow: 0 0 6px rgba(255, 51, 51, 0.8);
+	z-index: 5;
+	pointer-events: none;
+}
+
+.mmm-securitylux-display .securitylux-rec[data-flowing="true"] {
+	animation: securitylux-rec-blink 1.2s ease-in-out infinite;
+}
+
+.mmm-securitylux-display .securitylux-rec[data-flowing="false"] {
+	opacity: 0.25;
+	box-shadow: none;
+}
+
+@keyframes securitylux-rec-blink {
+	0%, 100% { opacity: 1; }
+	50% { opacity: 0.15; }
 }
 
 /* --- Toggle (kept for users who opt back into showToggleButton). --- */

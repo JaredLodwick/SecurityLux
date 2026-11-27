@@ -133,6 +133,13 @@ test("reports coarse travel direction", () => {
     still.update([person(0.5, 0.8)], 0);
     still.update([person(0.52, 0.8)], 1000);
     assert.strictEqual(directionOf(still.primary()), null, "jitter is not a direction");
+
+    // Short but strongly horizontal travel still reads: a passerby caught
+    // for only two ticks may not clear the general dead-zone.
+    const shortCrossing = new Tracker();
+    shortCrossing.update([person(0.30, 0.8)], 0);
+    shortCrossing.update([person(0.39, 0.81)], 500);
+    assert.strictEqual(directionOf(shortCrossing.primary()), "right");
 });
 
 test("records zone visits without repeating the current zone", () => {

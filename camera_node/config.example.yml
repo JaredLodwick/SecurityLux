@@ -25,6 +25,51 @@ camera:
   fps: 15
   # JPEG encoding quality 1-100. Higher = larger frames, more bandwidth.
   jpeg_quality: 70
+  # Adaptive streaming. The camera watches its own picture for motion and
+  # only sends full-rate frames while the scene is active (plus a hold
+  # window after the last movement). While the scene is still it sends at
+  # idle_fps instead - one frame a second is plenty for an empty doorway,
+  # and the hub still records it.
+  #
+  # This is a stability feature, not just bandwidth saving: sustained
+  # full-rate streaming is what trips the door camera WiFi chip's kernel
+  # bug (the Pi wedges every few minutes streaming, and runs for hours
+  # idle). Leave it on unless you are debugging the stream itself.
+  adaptive_streaming: true
+  # Frames per second sent while the scene is still.
+  idle_fps: 1.0
+  # Cap on frames per second sent while the scene is active. Capture and
+  # motion detection still run at the full fps above, so the camera
+  # notices movement just as fast; only the stream sent over WiFi is
+  # capped, which keeps sustained WiFi load (and the WiFi bug's chances
+  # of tripping) lower while someone is at the door.
+  active_fps: 6.0
+  # Seconds to keep streaming at full rate after the last detected motion.
+  motion_hold_seconds: 15
+  # Motion sensitivity. The camera scores each frame 0-255 by how much it
+  # changed from the previous one; a frame at or above this counts as
+  # motion. A still scene with sensor noise scores about 1-2, a person
+  # entering scores far higher. Lower = more sensitive.
+  motion_threshold: 3.5
+  # Second motion trip, for people just entering at the frame's edge: if
+  # at least this percentage of the picture changes strongly in one step,
+  # the frame counts as motion even when the whole-frame average above is
+  # still low. A passerby is only in frame for a couple of seconds, so
+  # that first partial frame matters. On a still scene the strongly
+  # changed area is 0.00%, so 1.0 has a wide noise margin.
+  motion_area_percent: 1.0
+  # Software auto-brightness. Many cheap webcams have no auto exposure:
+  # their brightness and gamma are fixed numbers, right for only one time
+  # of day. With this on, the camera watches its own picture's average
+  # brightness and slowly nudges the hardware gamma control to keep that
+  # average near auto_brightness_target as the light changes - brighter
+  # gamma at night, back down in the morning. It moves in small steps and
+  # only when the light has genuinely changed, so it never chases people
+  # or headlights. Cameras with real auto exposure do not need it.
+  auto_brightness: false
+  # Target average picture brightness, 0 (black) to 255 (white). 115 is a
+  # middle-of-the-road scene: not murky, not washed out.
+  auto_brightness_target: 115.0
 
 pisugar:
   # PiSugar daemon runs locally on the Pi over TCP.

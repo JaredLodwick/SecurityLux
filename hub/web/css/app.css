@@ -215,6 +215,22 @@ main { max-width: 1340px; margin: 0 auto; padding: 20px 24px 56px; }
   border-top: 1px solid var(--border);
 }
 
+/* Last-two-events strip between the frame and the footer. The newest event
+   reads at full strength with its clock time; the previous one is subdued
+   and held to a single line so the strip never grows the card. */
+.cam-events { padding: 8px 12px 2px; display: flex; flex-direction: column; gap: 3px; }
+.cam-events:empty { display: none; }
+.cam-event-line {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 12px; font-size: 0.88rem; color: var(--text);
+}
+.cam-event-line .cam-event-when { color: var(--text-muted); white-space: nowrap; font-size: 0.8rem; }
+.cam-event-line.prev { color: var(--text-dim); font-size: 0.78rem; }
+.cam-event-line.prev .cam-event-desc {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+.cam-event-line.prev .cam-event-when { color: var(--text-dim); font-size: 0.74rem; }
+
 .bbox-layer { position: absolute; inset: 0; pointer-events: none; }
 .bbox {
   position: absolute; border: 2px solid var(--accent);

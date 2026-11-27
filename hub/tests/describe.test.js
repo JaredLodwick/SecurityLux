@@ -60,16 +60,26 @@ test("uses the raw cam id when there is no friendly name", () => {
     assert.match(text, /the porch/);
 });
 
-test("mentions direction when passing with nothing else to say", () => {
-    const text = describeEvent({
+test("passing reads left/right travel as going out / coming in", () => {
+    const base = {
         camId: "front",
         friendlyName: "Front Door",
         behavior: "passing",
         durationMs: 2000,
-        startedAtMs: NOON,
-        direction: "right"
-    });
-    assert.strictEqual(text, "Someone passed by the Front Door heading right.");
+        startedAtMs: NOON
+    };
+    assert.strictEqual(
+        describeEvent({ ...base, direction: "right" }),
+        "Someone passed by the Front Door coming in."
+    );
+    assert.strictEqual(
+        describeEvent({ ...base, direction: "left" }),
+        "Someone passed by the Front Door going out."
+    );
+    assert.strictEqual(
+        describeEvent({ ...base, direction: "toward" }),
+        "Someone passed by the Front Door heading toward the camera."
+    );
 });
 
 test("loitering reports the total time", () => {

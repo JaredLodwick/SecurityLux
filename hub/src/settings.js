@@ -37,6 +37,7 @@ const GROUPS = {
     recording: "Recording",
     storage: "Storage",
     detection: "Detection",
+    doors: "Doors",
     led: "Door light",
     events: "Events",
     system: "System"
@@ -100,6 +101,22 @@ const SCHEMA = {
         group: "image", type: "float", default: 0, min: -1, max: 1, scope: "camera",
         label: "Pan vertically",
         help: "No effect at 1x zoom."
+    },
+    "image.dewarp": {
+        group: "image", type: "boolean", default: false, scope: "camera",
+        label: "Fisheye correction (dewarp)",
+        help: "Flattens the curved image from a wide-angle or peephole lens so " +
+              "straight lines look straight again. Applied on the camera, so " +
+              "recordings and detection get the corrected picture too. It " +
+              "cannot add detail - the corners are stretched, not sharpened - " +
+              "and the very edges of the widest view are cropped away."
+    },
+    "image.dewarpStrength": {
+        group: "image", type: "float", default: 0.6, min: 0, max: 1, scope: "camera",
+        label: "Dewarp strength",
+        help: "How hard to correct. 0 leaves the image almost as-is; 1 is the " +
+              "full correction for a strong fisheye. Too high can bow lines " +
+              "the other way on a mild lens. No effect when dewarp is off."
     },
 
     // ---- Continuous recording -----------------------------------------
@@ -284,6 +301,70 @@ const SCHEMA = {
         label: "Motion sensitivity",
         help: "Fraction of the frame that must change to wake the detector. Lower is more " +
               "sensitive. Raise it if wind or rain keeps waking the model."
+    },
+    "detection.useProcessedView": {
+        group: "detection", type: "boolean", default: false, scope: "both",
+        label: "Detect on the dewarped view",
+        help: "Run the detector on a further-flattened copy of the picture instead of the " +
+              "frame as published. The camera's own fisheye correction is only partial - it " +
+              "keeps the whole peephole circle in view - so people reach the model small and " +
+              "bent by the lens, and at low confidence thresholds the round lens edge itself " +
+              "can read as a person. The extra flattening makes people larger and upright. " +
+              "Only the detector sees the flattened copy: the live feed, recordings, and " +
+              "zones are unchanged, and detection boxes are mapped back onto the normal " +
+              "view. Costs a little extra hub CPU per detection frame."
+    },
+    "detection.processedStrength": {
+        group: "detection", type: "float", default: 0.4, min: 0, max: 1,
+        scope: "both", advanced: true,
+        label: "Dewarped-view strength",
+        help: "How hard the extra flattening for detection pushes. 0 is no correction; " +
+              "1 is the full fisheye correction. Only matters when detecting on the " +
+              "dewarped view."
+    },
+
+    // ---- Doors ----------------------------------------------------------
+    //
+    // Zones drawn with the "door" kind are watched for opening and closing,
+    // with no per-zone setup: mark the door once and its state is tracked.
+    // The watcher compares the zone's brightness against the rest of the
+    // view, so daylight swings and the camera's auto-brightness cancel out —
+    // what remains is the door itself (a dark doorway spilling light when it
+    // opens). An opening is logged as an event with its own clip, and the
+    // event ends when the door closes.
+    "doors.enabled": {
+        group: "doors", type: "boolean", default: true, scope: "both",
+        yamlPath: "doors.enabled",
+        label: "Track door open/closed",
+        help: "Watches every zone marked as a door and logs an event, with a clip, " +
+              "when one opens. The event ends when the door closes, so its length " +
+              "is how long the door stood open."
+    },
+    "doors.openThreshold": {
+        group: "doors", type: "float", default: 60, min: 5, max: 200, scope: "both",
+        yamlPath: "doors.openThreshold", advanced: true,
+        label: "Open threshold",
+        help: "How much brighter than the rest of the view a door zone must read to " +
+              "count as opening. Measured on a lit-interior door: closed reads about " +
+              "+10 to +35, open about +105. Raise it if a door false-fires; lower it " +
+              "for a door that opens into a dim room."
+    },
+    "doors.closeThreshold": {
+        group: "doors", type: "float", default: 45, min: 0, max: 195, scope: "both",
+        yamlPath: "doors.closeThreshold", advanced: true,
+        label: "Close threshold",
+        help: "The reading must fall back to this level to count as closing. It sits " +
+              "below the open threshold on purpose — the gap between them is what " +
+              "stops the state flickering while a door is half open."
+    },
+    "doors.sustainSeconds": {
+        group: "doors", type: "float", default: 3, min: 0.5, max: 30, scope: "both",
+        yamlPath: "doors.sustainSeconds",
+        label: "Must hold for", unit: "s",
+        help: "A new reading has to hold this long before the door's state flips. " +
+              "Measured on real footage: someone moving around at the door lit the " +
+              "zone in bursts of at most ~1.5 seconds, while a real opening held " +
+              "for ~14 seconds — 3 seconds sits safely between the two."
     },
 
     // ---- Door light ---------------------------------------------------

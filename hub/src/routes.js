@@ -24,7 +24,7 @@ const { buildTimeline, resolveSeek, nextSegment } = require("./timeline");
 const WEB_ROOT = path.join(__dirname, "..", "web");
 
 /** Geometry keys, without the `image.` prefix. Used by the reset endpoint. */
-const IMAGE_KEYS = ["rotation", "flipHorizontal", "flipVertical", "zoom", "panX", "panY"];
+const IMAGE_KEYS = ["rotation", "flipHorizontal", "flipVertical", "zoom", "panX", "panY", "dewarp", "dewarpStrength"];
 
 /**
  * @typedef {object} Ctx
@@ -140,12 +140,73 @@ const ROUTES = [
                 const stage = Number.isFinite(body && body.stage)
                     ? Math.max(0, Math.min(4, Math.round(body.stage)))
                     : 3;
-                const result = hub.sendLedCommand(camId, stage, { test: true, ttlMs: 6000 });
+                const direction = body && typeof body.direction === "string"
+                    ? body.direction
+                    : undefined;
+                const result = hub.sendLedCommand(camId, stage, { test: true, ttlMs: 6000, direction });
                 return result.ok
                     ? sendJson(res, 202, { ok: true, stage })
                     : sendError(res, 409, result.error);
             });
         }
+    },
+    {
+        // Ask displays showing this camera to play an event clip in place
+        // of the live feed. Body: { eventId } for a specific event, or {}
+        // for the most recent event that has a clip. The command rides out
+        // on the status response; the display acknowledges via /done.
+        method: "POST", pattern: /^\/cam\/([^/]+)\/playback$/,
+        handler: ({ hub, req, res, params }) => {
+            const camId = params[0];
+            readJsonBody(req, (err, body) => {
+                if (err) return sendError(res, 400, err.message);
+                if (!hub.store) return sendError(res, 500, "event store unavailable");
+                let event = null;
+                if (body && body.eventId !== undefined && body.eventId !== null) {
+                    event = hub.store.getEvent(Number(body.eventId));
+                    if (!event || event.cam_id !== camId) {
+                        return sendError(res, 404, "event not found for this camera");
+                    }
+                } else {
+                    const list = hub.store.queryEvents({
+                        camId, withClipOnly: true, limit: 1
+                    });
+                    event = list && list[0] ? list[0] : null;
+                }
+                if (!event) return sendError(res, 404, "no event with a clip for this camera");
+                if (!event.clip_path || event.clip_pruned) {
+                    return sendError(res, 409, "event has no clip");
+                }
+                const commandId = hub.requestPlayback(camId, event);
+                return sendJson(res, 202, {
+                    ok: true,
+                    command_id: commandId,
+                    event: {
+                        id: event.id,
+                        started_at_ms: event.started_at_ms,
+                        description: event.description || null
+                    }
+                });
+            });
+        }
+    },
+    {
+        // Display acknowledgement: the clip finished (or failed), so the
+        // command comes down and the display returns to the live feed.
+        method: "POST", pattern: /^\/cam\/([^/]+)\/playback\/done$/,
+        handler: ({ hub, req, res, params }) => {
+            readJsonBody(req, (err, body) => {
+                if (err) return sendError(res, 400, err.message);
+                const cleared = hub.clearPlayback(params[0], body && body.command_id);
+                return sendJson(res, 200, { ok: true, cleared });
+            });
+        }
+    },
+    {
+        // Cancel a pending playback before (or while) a display plays it.
+        method: "DELETE", pattern: /^\/cam\/([^/]+)\/playback$/,
+        handler: ({ hub, res, params }) =>
+            sendJson(res, 200, { ok: true, cleared: hub.clearPlayback(params[0]) })
     },
 
     // ---- Per-camera settings + zones ----------------------------------

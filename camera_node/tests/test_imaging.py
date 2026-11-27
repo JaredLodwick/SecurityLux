@@ -230,6 +230,41 @@ class TestFromMessage:
         assert ImageSettings.from_message(original.to_dict()) == original
 
 
+class TestDewarp:
+    def test_dewarp_off_is_identity(self):
+        assert ImageSettings(dewarp=False, dewarp_strength=0.9).is_identity is True
+
+    def test_dewarp_on_is_not_identity(self):
+        assert ImageSettings(dewarp=True).is_identity is False
+
+    def test_dewarp_preserves_shape(self):
+        frame = marked_frame()
+        out = apply(frame, ImageSettings(dewarp=True, dewarp_strength=0.6))
+        assert out.shape == frame.shape
+
+    def test_dewarp_actually_moves_pixels(self):
+        # A radial gradient is the fisheye signature: correction must change
+        # the picture, not pass it through untouched.
+        y, x = np.mgrid[0:480, 0:640]
+        dist = np.sqrt((x - 320) ** 2 + (y - 240) ** 2)
+        frame = np.clip(255 - dist, 0, 255).astype(np.uint8)
+        frame = np.dstack([frame] * 3)
+        out = apply(frame, ImageSettings(dewarp=True, dewarp_strength=0.8))
+        assert not np.array_equal(out, frame)
+
+    def test_dewarp_strength_is_clamped(self):
+        assert ImageSettings.from_message(
+            {"dewarp": True, "dewarpStrength": 7}
+        ).dewarp_strength == 1.0
+        assert ImageSettings.from_message(
+            {"dewarp": True, "dewarpStrength": -2}
+        ).dewarp_strength == 0.0
+
+    def test_dewarp_round_trips_through_to_dict(self):
+        original = ImageSettings(dewarp=True, dewarp_strength=0.45)
+        assert ImageSettings.from_message(original.to_dict()) == original
+
+
 class TestSettingsAreImmutable:
     def test_cannot_be_mutated_in_place(self):
         # The capture thread reads this without a lock, relying on it being

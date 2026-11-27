@@ -193,6 +193,7 @@
         const route = currentRoute();
         updateNav(route.section);
         renderBanners();
+        if (route.section !== "live" && dom.brand) dom.brand.textContent = "Security Lux";
 
         switch (route.section) {
             case "events": return renderEventsView();
@@ -254,6 +255,9 @@
         if (!state.cams.length) return;
 
         const cam = selected ? state.cams.find((c) => c.cam_id === selected) : null;
+        // The header brand slot carries the camera name on the Live view —
+        // the camera is the title of this page, not the product name.
+        if (dom.brand) dom.brand.textContent = cam ? (cam.name || cam.cam_id) : "Cameras";
         const left = el("div.page-header-left");
 
         if (cam) {
@@ -271,18 +275,18 @@
                 }),
                 cam.name || cam.cam_id
             ]));
-            const bits = [];
-            if (cam.session_active) bits.push("recording");
-            if (cam.behavior && cam.behavior !== "idle") bits.push(cam.behavior);
-            if (cam.uptime_s) bits.push(`up ${SL.formatDuration(cam.uptime_s * 1000)}`);
-            if (cam.reconnects > 1) bits.push(`${cam.reconnects} connections`);
-            if (bits.length) left.appendChild(el("span.small.muted", { text: bits.join(" · ") }));
         } else {
             left.appendChild(el("h2", { text: "Cameras" }));
         }
 
         const actions = el("div.page-header-actions");
         if (cam) {
+            // Camera status, up on the title row to the right of the name
+            // (it used to live in a muted line under the name).
+            actions.appendChild(el("span.badge", {
+                dataset: { kind: !cam.connected ? "alert" : (cam.state === "on" ? "live" : "alert") },
+                text: !cam.connected ? "Offline" : (cam.state === "on" ? "On" : "Off")
+            }));
             // No "Adjust image" button here — those controls live on the feed
             // itself, behind the gear in its corner, so the picture stays
             // visible while you tune it.
@@ -399,6 +403,7 @@
     // ---------------------------------------------------------------
 
     function boot() {
+        dom.brand = document.getElementById("brand");
         dom.banners = document.getElementById("banners");
         dom.view = document.getElementById("view");
         dom.nav = document.getElementById("tabs");

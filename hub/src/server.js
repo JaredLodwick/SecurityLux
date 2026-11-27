@@ -32,6 +32,7 @@ const { StorageManager } = require("./storage");
 const { Detector } = require("./detector");
 const { Recorder } = require("./recorder");
 const { SessionManager } = require("./session");
+const { DoorWatcher } = require("./door-state");
 const { FrameBuffer } = require("./framebuffer");
 const { Recognizer } = require("./recognize");
 const continuous = require("./continuous");
@@ -40,6 +41,7 @@ const { matchRoute } = require("./routes");
 const media = require("./media");
 const imageControls = require("./image-controls");
 const eventLog = require("./event-log");
+const clipDirection = require("./clip-direction");
 const enrollment = require("./enrollment");
 const { sendError } = require("./http-util");
 
@@ -47,8 +49,38 @@ const HUB_VERSION = require("../package.json").version;
 
 const STATUS_STALE_MS = 30_000;
 const DETECTION_FRESH_MS = 1500;
+// A display playback command nobody picks up (mirror off, module hidden)
+// expires rather than surprising someone minutes later.
+const PLAYBACK_TTL_MS = 300_000;
 const OFFLINE_CHECK_MS = 60_000;
 const LED_TICK_MS = 2000;
+// Camera alert thresholds, surfaced through statusFor as `alerts` so the
+// displays can flag real trouble in their status area. 80C is the Pi's
+// soft thermal limit, where throttling starts; 20% is low enough that a
+// camera running on its battery needs attention soon, not eventually.
+const HOT_TEMP_C = 80;
+const LOW_BATTERY_PCT = 20;
+
+// The important-things list for one camera, most important first. Each
+// entry is {kind, label} plus a `detail` when a number helps (the actual
+// temperature). Displays show the first entry; the rest still ride along
+// in the status for anything that wants the full picture.
+function alertsFor (reported) {
+    const alerts = [];
+    if (typeof reported.temp_c === "number" && reported.temp_c >= HOT_TEMP_C) {
+        alerts.push({ kind: "hot", label: "TOO HOT", detail: `${Math.round(reported.temp_c)}°` });
+    }
+    if (reported.on_battery === true
+        && typeof reported.battery_pct === "number"
+        && reported.battery_pct <= LOW_BATTERY_PCT) {
+        alerts.push({ kind: "low_battery", label: "LOW BATTERY" });
+    } else if (reported.on_battery === true) {
+        // Running on the PiSugar means the door lost mains power (or was
+        // unplugged) - worth seeing even while the battery is healthy.
+        alerts.push({ kind: "on_battery", label: "ON BATTERY" });
+    }
+    return alerts;
+}
 
 /**
  * Below this the clock is obviously wrong (it's before this code was written),
@@ -91,6 +123,7 @@ class HubServer {
         this.storage = null;
         this.detector = null;
         this.sessionManager = null;
+        this.doorWatcher = null;
         this.recognizer = null;
 
         this.detectionEnabled = false;
@@ -99,6 +132,7 @@ class HubServer {
 
         this._zoneCache = new Map();
         this._ledState = new Map();       // camId -> { stage, sentAt, ttlMs }
+        this._playback = new Map();       // camId -> { commandId, eventId, requestedAt }
         this._offlineTimer = null;
         this._ledTimer = null;
         this._clockWarned = false;
@@ -205,6 +239,26 @@ class HubServer {
             getZones: (camId) => this.zonesFor(camId),
             onBehaviorChange: (camId, state) => this._onBehaviorChange(camId, state),
             onEventFinalized: (event) => this._onEventFinalized(event),
+            onClipFinalized: (rowId) => this._onClipFinalized(rowId),
+            logger: motionLog
+        });
+
+        // Door state is a separate watcher on purpose: it samples frames,
+        // not detections, so it runs whether or not the person detector is
+        // up, and a door session never competes with a person session for
+        // the camera's session slot — the two overlap constantly in real
+        // life (someone opens the door mid-event).
+        this.doorWatcher = new DoorWatcher({
+            store: this.store,
+            settings: this.settings,
+            clipsRoot: this.clipsRoot,
+            storage: this.storage,
+            recorderFactory: (cam, opts) => new Recorder({ cam, ...opts, logger: recordingLog }),
+            getCam: (camId) => this.getCam(camId),
+            getZones: (camId) => this.zonesFor(camId),
+            onEventFinalized: (event) => this._onEventFinalized(event),
+            onClipFinalized: (rowId) => this._onClipFinalized(rowId),
+            isClockSane: () => this.clockIsSane(),
             logger: motionLog
         });
 
@@ -230,6 +284,11 @@ class HubServer {
 
         if (this.sessionManager) {
             try { await this.sessionManager.forceEndAll("hub-stop"); } catch (_) { /* ignore */ }
+        }
+        if (this.doorWatcher) {
+            try { await this.doorWatcher.forceEndAll("hub-stop"); } catch (_) { /* ignore */ }
+            try { this.doorWatcher.stop(); } catch (_) { /* ignore */ }
+            this.doorWatcher = null;
         }
         if (this.detector) {
             try { await this.detector.stop(); } catch (_) { /* ignore */ }
@@ -366,6 +425,7 @@ class HubServer {
         this._syncContinuous(cam);
 
         if (this.detector) this.detector.attachCam(cam);
+        if (this.doorWatcher) this.doorWatcher.attachCam(cam);
 
         ws.on("message", (data, isBinary) => {
             cam.lastSeenAt = Date.now();
@@ -405,6 +465,7 @@ class HubServer {
                     resolution: msg.resolution,
                     battery_pct: msg.battery_pct,
                     on_battery: msg.on_battery,
+                    temp_c: msg.temp_c,
                     camera_available: msg.camera_available,
                     led_available: msg.led_available,
                     uptime_s: msg.uptime_s,
@@ -430,6 +491,10 @@ class HubServer {
             }
             if (this.sessionManager) {
                 this.sessionManager.forceEnd(camId, "cam-disconnected")
+                    .catch(() => { /* logged inside */ });
+            }
+            if (this.doorWatcher) {
+                this.doorWatcher.forceEnd(camId, "cam-disconnected")
                     .catch(() => { /* logged inside */ });
             }
         };
@@ -497,6 +562,8 @@ class HubServer {
             resolution: reported.resolution ?? null,
             battery_pct: reported.battery_pct ?? null,
             on_battery: reported.on_battery ?? null,
+            temp_c: reported.temp_c ?? null,
+            alerts: alertsFor(reported),
             camera_available: reported.camera_available ?? null,
             led_available: reported.led_available ?? null,
             uptime_s: reported.uptime_s ?? null,
@@ -515,6 +582,8 @@ class HubServer {
             led_stage: behavior ? behavior.stage : 0,
             person_count: behavior ? behavior.personCount : 0,
             session_active: this.sessionManager ? this.sessionManager.isActive(camId) : false,
+            doors: this.doorWatcher ? this.doorWatcher.statesFor(camId) : [],
+            playback: this.playbackFor(camId),
             continuous: this.continuousStatusFor(camId),
             connected_at: cam.connectedAt || null,
             reconnects: cam.reconnects
@@ -523,6 +592,57 @@ class HubServer {
 
     allStatuses () {
         return [...this.cams.keys()].map((id) => this.statusFor(id));
+    }
+
+    // ==================================================================
+    //  Display playback (event clips on the mirror)
+    // ==================================================================
+    //
+    // A playback command is a one-shot instruction to whatever display is
+    // showing this camera (the MagicMirror module): "play this event's
+    // clip in place of the live feed, then go back to live." The hub only
+    // holds the request; the display polls it through statusFor, plays the
+    // clip from /events/<id>/clip, and acknowledges with clearPlayback.
+    // Commands expire (PLAYBACK_TTL_MS) so a mirror that was off doesn't
+    // burst into a stale replay when it comes back.
+
+    requestPlayback (camId, event) {
+        const commandId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        this._playback.set(camId, { commandId, eventId: event.id, requestedAt: Date.now() });
+        this.log.info(`[hub] playback requested for ${camId}: event ${event.id} (${commandId})`);
+        return commandId;
+    }
+
+    playbackFor (camId) {
+        const cmd = this._playback.get(camId);
+        if (!cmd) return null;
+        if (Date.now() - cmd.requestedAt > PLAYBACK_TTL_MS) {
+            this._playback.delete(camId);
+            return null;
+        }
+        const event = this.store ? this.store.getEvent(cmd.eventId) : null;
+        if (!event || !event.clip_path || event.clip_pruned) {
+            // The clip was pruned or the event deleted after the request.
+            this._playback.delete(camId);
+            return null;
+        }
+        return {
+            command_id: cmd.commandId,
+            event_id: cmd.eventId,
+            started_at_ms: event.started_at_ms,
+            description: event.description || null,
+            behavior: event.behavior || null
+        };
+    }
+
+    /** Returns true when a command was actually cleared. */
+    clearPlayback (camId, commandId) {
+        const cmd = this._playback.get(camId);
+        if (!cmd) return false;
+        if (commandId && cmd.commandId !== commandId) return false;
+        this._playback.delete(camId);
+        this.log.info(`[hub] playback cleared for ${camId} (${cmd.commandId})`);
+        return true;
     }
 
     // ==================================================================
@@ -645,7 +765,7 @@ class HubServer {
     //  Door light — thin delegates over led.js
     // ==================================================================
 
-    _onBehaviorChange (camId, state) { this.sendLedCommand(camId, state.stage, {}); }
+    _onBehaviorChange (camId, state) { this.sendLedCommand(camId, state.stage, { direction: state.direction }); }
     sendLedCommand (camId, stage, opts) { return led.sendStage(this, camId, stage, opts); }
     _sendLedConfig (camId) { return led.sendConfig(this, camId); }
     _startLedRefresh () { this._ledTimer = led.startRefresh(this, LED_TICK_MS); }
@@ -687,6 +807,7 @@ class HubServer {
     }
 
     _onEventFinalized (event) { return eventLog.onEventFinalized(this, event); }
+    _onClipFinalized (rowId) { return clipDirection.onClipFinalized(this, rowId); }
     redescribeEvent (eventId) { return eventLog.redescribeEvent(this, eventId); }
     redescribeAll (camId) { return eventLog.redescribeAll(this, camId); }
     deleteEvent (eventId) { return eventLog.deleteEvent(this, eventId); }

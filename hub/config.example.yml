@@ -37,6 +37,24 @@ detection:
   # Tuning knobs — also editable in the dashboard under Settings > Detection.
   fps: 2                        # detector ticks per second
   confidence: 0.45              # minimum person score to count as a detection
+  # useProcessedView: false     # run the detector on a further-dewarped copy of the
+                                # frame (people larger and upright; the camera's own
+                                # correction is only partial). Feed, recordings, and
+                                # zones are unchanged — boxes are mapped back.
+  # processedStrength: 0.4      # how hard that extra dewarp pushes (0-1)
+
+# --- Door open/closed tracking ---
+# Zones drawn with the "door" kind are watched for opening and closing with
+# no per-zone setup: mark the door once and its state is tracked. The hub
+# compares the zone's brightness against the rest of the view, so daylight
+# and the camera's auto-brightness cancel out. An opening is logged as an
+# event with its own clip; the event ends when the door closes.
+# Also editable in the dashboard under Settings > Doors.
+doors:
+  enabled: true
+  openThreshold: 60             # brightness above the rest of the view = opening
+  closeThreshold: 45            # back below this = closed (gap prevents flicker)
+  sustainSeconds: 3             # a reading must hold this long to flip the state
 
 # --- Per-event video recording ---
 # All of these are editable in the dashboard under Settings > Recording, and can

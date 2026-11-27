@@ -25,8 +25,9 @@ settings pays nothing at all — no copy, no branch beyond one boolean.
 
 When adjustments are active: 180° rotation and flips are cheap array views;
 90/270 is a transpose plus a flip; zoom is a slice plus one `cv2.resize`.
-At 640x480 the whole chain is low single-digit milliseconds, against a 66 ms
-budget at 15 fps.
+Dewarp is one `cv2.remap` against precomputed tables (see below). At 640x480
+the whole chain is low single-digit milliseconds, against a 66 ms budget at
+15 fps.
 
 Note that 90° and 270° rotation swap width and height, so the camera's
 effective resolution changes — `output_size` is the source of truth for what
@@ -63,6 +64,8 @@ class ImageSettings:
     zoom: float = 1.0                 # 1.0 = full frame, 4.0 = 4x digital zoom
     pan_x: float = 0.0                # -1 fully left, +1 fully right (only when zoomed)
     pan_y: float = 0.0                # -1 fully up, +1 fully down
+    dewarp: bool = False              # fisheye correction for wide / peephole lenses
+    dewarp_strength: float = 0.6      # 0 = almost none, 1 = full correction
 
     @property
     def is_identity(self) -> bool:
@@ -72,6 +75,7 @@ class ImageSettings:
             and not self.flip_horizontal
             and not self.flip_vertical
             and self.zoom <= MIN_ZOOM
+            and not self.dewarp
         )
 
     @property
@@ -87,6 +91,8 @@ class ImageSettings:
             "zoom": round(self.zoom, 3),
             "panX": round(self.pan_x, 3),
             "panY": round(self.pan_y, 3),
+            "dewarp": self.dewarp,
+            "dewarpStrength": round(self.dewarp_strength, 3),
         }
 
     @classmethod
@@ -110,6 +116,10 @@ class ImageSettings:
             zoom=_clamp_float(msg.get("zoom"), current.zoom, MIN_ZOOM, MAX_ZOOM),
             pan_x=_clamp_float(msg.get("panX"), current.pan_x, -1.0, 1.0),
             pan_y=_clamp_float(msg.get("panY"), current.pan_y, -1.0, 1.0),
+            dewarp=_clamp_bool(msg.get("dewarp"), current.dewarp),
+            dewarp_strength=_clamp_float(
+                msg.get("dewarpStrength"), current.dewarp_strength, 0.0, 1.0
+            ),
         )
 
     def with_rotation(self, rotation: int) -> "ImageSettings":
@@ -125,17 +135,21 @@ def output_size(width: int, height: int, settings: ImageSettings) -> tuple[int, 
 
 def apply(frame: np.ndarray, settings: ImageSettings) -> np.ndarray:
     """
-    Apply zoom, then flips, then rotation.
+    Apply dewarp, then zoom, then flips, then rotation.
 
     Order matters and is chosen to match what a person expects while adjusting:
-    zoom picks *what* you see, flips and rotation decide how it's oriented. Doing
-    rotation first would make the pan axes swap under the user mid-drag, which
-    feels broken.
+    dewarp corrects the lens itself, so it runs on the raw frame before
+    anything else touches it; zoom picks *what* you see, flips and rotation
+    decide how it's oriented. Doing rotation first would make the pan axes
+    swap under the user mid-drag, which feels broken.
     """
     if frame is None or settings.is_identity:
         return frame
 
     result = frame
+    if settings.dewarp:
+        result = _apply_dewarp(result, settings)
+
     if settings.zoom > MIN_ZOOM:
         result = _apply_zoom(result, settings)
 
@@ -184,6 +198,72 @@ def _apply_zoom(frame: np.ndarray, settings: ImageSettings) -> np.ndarray:
     # INTER_LINEAR: INTER_CUBIC looks marginally better and costs noticeably
     # more per frame on a Zero 2 W, which is the wrong trade at 15 fps.
     return cv2.resize(cropped, (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+# ---------------------------------------------------------------------------
+#  Dewarp (fisheye correction)
+# ---------------------------------------------------------------------------
+#
+# There is no calibration step, and for this class of camera there cannot
+# reasonably be one: the lens is an unbranded peephole / wide-angle probe
+# whose true intrinsics nobody knows. So the model is deliberately simple —
+# an assumed short focal length and a single fisheye coefficient that scales
+# with the user's strength slider — and the slider IS the calibration. The
+# user drags until straight lines look straight, which for a door viewer is
+# the whole requirement.
+#
+# The remap tables depend only on (width, height, strength), so they are
+# built once and cached; per frame the cost is one cv2.remap, a few
+# milliseconds at 640x480. Strength is quantized to 0.05 steps so dragging
+# the slider cannot grow the cache without bound.
+
+_DEWARP_MAP_CACHE: dict[tuple[int, int, float], tuple[np.ndarray, np.ndarray]] = {}
+_DEWARP_CACHE_MAX = 8
+
+# Assumed source focal length as a fraction of frame width. A peephole probe
+# is an extreme fisheye, so this is short; the value mainly anchors the
+# strength mapping below.
+_DEWARP_SRC_FOCAL = 0.45
+
+
+def _dewarp_maps(width: int, height: int, strength: float):
+    key = (width, height, round(strength * 20) / 20.0)
+    cached = _DEWARP_MAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    f_src = width * _DEWARP_SRC_FOCAL
+    k = np.array(
+        [[f_src, 0.0, width / 2.0], [0.0, f_src, height / 2.0], [0.0, 0.0, 1.0]]
+    )
+    # One fisheye coefficient, scaled by strength. Negative k1 is the barrel
+    # compression a fisheye actually has; cv2.fisheye undistorts against it.
+    d = np.array([-0.28 * key[2], 0.0, 0.0, 0.0])
+    # The output focal length grows with strength: a stronger correction
+    # keeps a narrower, flatter field of view instead of stretching the
+    # extreme edges across the whole frame.
+    f_out = width * (_DEWARP_SRC_FOCAL + 0.35 * key[2])
+    new_k = np.array(
+        [[f_out, 0.0, width / 2.0], [0.0, f_out, height / 2.0], [0.0, 0.0, 1.0]]
+    )
+    maps = cv2.fisheye.initUndistortRectifyMap(
+        k, d, np.eye(3), new_k, (width, height), cv2.CV_32FC1
+    )
+
+    if len(_DEWARP_MAP_CACHE) >= _DEWARP_CACHE_MAX:
+        _DEWARP_MAP_CACHE.clear()
+    _DEWARP_MAP_CACHE[key] = maps
+    return maps
+
+
+def _apply_dewarp(frame: np.ndarray, settings: ImageSettings) -> np.ndarray:
+    """Flatten fisheye curvature with a cached remap. Same size in and out."""
+    height, width = frame.shape[:2]
+    map_x, map_y = _dewarp_maps(width, height, settings.dewarp_strength)
+    return cv2.remap(
+        frame, map_x, map_y, interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+    )
 
 
 def _clamp_rotation(value: Any, fallback: int) -> int:
