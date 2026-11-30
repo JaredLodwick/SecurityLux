@@ -21,9 +21,16 @@
  * Separating "the event is over" from "stop writing video" is what lets the clip
  * show someone walking away.
  *
- * The mjpeg demuxer assigns timestamps from `-framerate`, not from arrival time,
- * so dumping 75 buffered frames at once and then feeding live frames at 15 fps
- * still produces a correctly-paced clip.
+ * The mjpeg demuxer assigns timestamps from `-framerate`, not from arrival
+ * time, so this recorder paces frames onto a wall-clock timeline itself:
+ * each real frame is emitted at the slot its timestamp earns at the output
+ * fps, and the previously held frame is repeated to fill the slots between
+ * real frames (the same approach as the continuous recorder). That pacing
+ * matters because the door camera's adaptive streaming does NOT deliver
+ * 15 fps - it sends 1 fps while the scene is still and about 6 fps while
+ * active. Writing those frames back-to-back at a stamped 15 fps played a
+ * 2-second pass-by back in 0.73 seconds, fast enough to miss the person
+ * entirely (seen live 2026-11-29 on the 08:21 clip).
  *
  * ============================================================================
  *  Codec
@@ -47,6 +54,12 @@ const FRAME_POLL_MS = 50;
 const STDIN_DRAIN_TIMEOUT_MS = 2000;
 const STOP_GRACE_MS = 5000;
 const THUMB_WIDTH = 400;
+// Longest stretch of held-frame repeats one pacing step may emit. A camera
+// freeze longer than this mid-event compresses the rest of the gap instead
+// of bursting hundreds of duplicate frames into the encoder at once; the
+// per-tick pump keeps filling on later ticks, so only a freeze that also
+// ends the event actually loses time.
+const MAX_FILL_SECONDS = 10;
 
 class Recorder {
     /**
@@ -77,6 +90,14 @@ class Recorder {
         this.framesWritten = 0;
         this.preRollFrames = 0;
         this.lastSeq = -1;
+        // Wall-clock pacing state (see the header). _originTs is the real
+        // timestamp of the first frame on the clip timeline; every frame is
+        // emitted at the output-fps slot its own timestamp earns, with
+        // _heldJpeg repeated into the slots no real frame covers.
+        this._fps = 15;
+        this._originTs = null;
+        this._heldJpeg = null;
+        this._lastRealTs = 0;
         this._tickTimer = null;
         this._exitPromise = null;
         this._absPath = null;
@@ -98,6 +119,7 @@ class Recorder {
 
         const codec = this.cfg.codec === "mkv" ? "mkv" : "h264";
         const fps = clampNumber(this.cfg.fps, 1, 60, 15);
+        this._fps = fps;
         const crf = clampNumber(this.cfg.crf, 18, 40, 28);
         const { absPath, relPath } = this._buildPaths(codec);
         fs.mkdirSync(path.dirname(absPath), { recursive: true });
@@ -162,19 +184,71 @@ class Recorder {
             });
         });
 
-        this._flushPreRoll();
+        this._seedPreRoll();
         this._scheduleTick(0);
     }
 
     /**
-     * Write the buffered pre-roll frames, then hand off to the live tick loop.
+     * Emit one real frame at the position its timestamp earns on the clip
+     * timeline, first repeating the held frame into any slots between the
+     * previous frame and this one. Returns false if any write signalled
+     * backpressure, so the live path can wait for drain; the pre-roll seed
+     * ignores the return (Node buffers the burst in memory, as it did for
+     * the old unpaced flush, and ffmpeg drains it concurrently).
+     */
+    _paceWrite(jpeg, tsMs) {
+        if (!this.proc || !this.proc.stdin.writable || this.stopped) return true;
+
+        let drained = true;
+        const put = (buf) => {
+            let ok;
+            try {
+                ok = this.proc.stdin.write(buf);
+            } catch (err) {
+                this.log.warn(`[hub] ffmpeg write failed: ${err.message}`);
+                this.stopped = true;
+                return;
+            }
+            this.framesWritten += 1;
+            if (ok === false) drained = false;
+        };
+
+        if (this._originTs === null) {
+            this._originTs = tsMs;
+            put(jpeg);
+            this._heldJpeg = jpeg;
+            this._lastRealTs = tsMs;
+            return drained;
+        }
+
+        const intervalMs = 1000 / this._fps;
+        const slot = Math.max(0, Math.round((tsMs - this._originTs) / intervalMs));
+        let fill = slot - this.framesWritten;
+        if (fill > 0 && this._heldJpeg) {
+            fill = Math.min(fill, this._fps * MAX_FILL_SECONDS);
+            for (let i = 0; i < fill; i += 1) {
+                put(this._heldJpeg);
+                if (this.stopped) return drained;
+            }
+        }
+        put(jpeg);
+        this._heldJpeg = jpeg;
+        if (tsMs > this._lastRealTs) this._lastRealTs = tsMs;
+        return drained;
+    }
+
+    /**
+     * Write the buffered pre-roll frames through the pacing writer, then
+     * hand off to the live tick loop. The buffered frames carry their real
+     * timestamps, so a 5-second pre-roll gathered at the camera's 1 fps
+     * idle rate becomes 5 seconds of clip, not a third of a second.
      *
      * Synchronous writes are fine here: this is a couple of megabytes into a
      * pipe at session start, and doing it inline guarantees the pre-roll lands
      * ahead of any live frame. `lastSeq` is advanced past the buffered frames so
      * the tick loop doesn't duplicate the newest one.
      */
-    _flushPreRoll() {
+    _seedPreRoll() {
         const seconds = clampNumber(this.cfg.preRollSeconds, 0, 30, 5);
         if (!this.frameBuffer || seconds <= 0) return;
 
@@ -183,15 +257,10 @@ class Recorder {
 
         for (const frame of frames) {
             if (this.stopped || !this.proc || !this.proc.stdin.writable) break;
-            try {
-                this.proc.stdin.write(frame.jpeg);
-                this.framesWritten += 1;
-                this.preRollFrames += 1;
-                if (typeof frame.seq === "number") this.lastSeq = frame.seq;
-            } catch (err) {
-                this.log.warn(`[hub] pre-roll write failed: ${err.message}`);
-                break;
-            }
+            this._paceWrite(frame.jpeg, frame.ts);
+            this.preRollFrames += 1;
+            if (typeof frame.seq === "number") this.lastSeq = frame.seq;
+            if (this.stopped) break;
         }
         this.log.info(
             `[hub] pre-roll ${this.cam.id}: ${this.preRollFrames} frames (${seconds}s)`
@@ -340,15 +409,13 @@ class Recorder {
         const jpeg = cam.lastJpeg;
         this.lastSeq = cam.frameSeq;
 
-        let drainedSync;
-        try {
-            drainedSync = this.proc.stdin.write(jpeg);
-        } catch (err) {
-            this.log.warn(`[hub] ffmpeg write failed: ${err.message}`);
-            this.stopped = true;
-            return;
-        }
-        this.framesWritten += 1;
+        // The frame's own arrival time, not the moment this tick noticed
+        // it - the pacing timeline runs on when frames really happened.
+        const ts = (typeof cam.lastJpegAt === "number" && isFinite(cam.lastJpegAt))
+            ? cam.lastJpegAt
+            : Date.now();
+        const drainedSync = this._paceWrite(jpeg, ts);
+        if (this.stopped) return;
 
         if (drainedSync === false) {
             try {
