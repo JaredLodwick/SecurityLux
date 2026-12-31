@@ -29,11 +29,27 @@
  *
  * Sessions shorter than `minClipSeconds` are dropped so a single-frame false
  * positive doesn't litter the log.
+ *
+ * ============================================================================
+ *  Motion sessions
+ * ============================================================================
+ *
+ * A second way in: `observeMotion` feeds the pixel-motion tracks
+ * (motion-tracker.js). When a track qualifies — sustained, person-sized,
+ * actually travelling — and no session is active, a session of type
+ * "motion" opens through the same recorder/store machinery. It is the
+ * release valve for the model's blind spots on a soft peephole image: the
+ * pass is in the log with a clip, labelled as movement rather than as a
+ * recognised person, and it never drives the door light or the webhook.
+ * If the model recognises someone while a motion session is open, the
+ * session converts in place to a person session — same row, same recorder,
+ * same start — rather than splitting one pass into two events.
  */
 
 const { Tracker, classifyTrack, ledStageFor } = require("./tracker");
+const { MotionTracker } = require("./motion-tracker");
 const { isIgnored, primaryZone } = require("./zones");
-const { describeEvent } = require("./describe");
+const { describeEvent, describeMotion } = require("./describe");
 
 class SessionManager {
     /**
@@ -76,6 +92,7 @@ class SessionManager {
 
         this.sessions = new Map();     // camId -> session state
         this.trackers = new Map();     // camId -> Tracker
+        this.motionTrackers = new Map(); // camId -> MotionTracker
         this.behaviors = new Map();    // camId -> last emitted behavior state
 
         // Ends triggered by the grace window fire from inside `observe()`,
@@ -112,6 +129,25 @@ class SessionManager {
             this.trackers.set(camId, tracker);
         }
         return tracker;
+    }
+
+    _motionTracker(camId) {
+        let tracker = this.motionTrackers.get(camId);
+        if (!tracker) {
+            tracker = new MotionTracker({ now: this.now });
+            this.motionTrackers.set(camId, tracker);
+        }
+        return tracker;
+    }
+
+    /** Motion-track qualification thresholds, resolved per camera. */
+    _motionThresholds(camId) {
+        return {
+            minSeconds: this.settings.get("detection.motionMinSeconds", camId),
+            minArea: this.settings.get("detection.motionMinArea", camId),
+            maxArea: this.settings.get("detection.motionMaxArea", camId),
+            minTravel: this.settings.get("detection.motionMinTravel", camId)
+        };
     }
 
     /** Behaviour thresholds, resolved per camera. Shared with the door light. */
@@ -170,6 +206,22 @@ class SessionManager {
             return;
         }
 
+        if (sess.type === "motion") {
+            if (!hasPerson) {
+                // A motion session's grace and classification are driven by
+                // observeMotion; the only duty left here is the length cap.
+                const maxClipMs = this.settings.get("recording.maxClipSeconds", camId) * 1000;
+                if (t - sess.startedAt >= maxClipMs) {
+                    this._trackEnd(this._endSession(camId, t, "max-length"));
+                }
+                return;
+            }
+            // The model caught up with a pass the pixels saw first: the
+            // motion session becomes a person session in place, then the
+            // normal person handling below takes over.
+            this._convertMotionSession(camId, sess, t);
+        }
+
         if (hasPerson) {
             sess.lastPersonAt = t;
             sess.detectionCount += 1;
@@ -193,6 +245,177 @@ class SessionManager {
         if (t - sess.lastPersonAt >= graceMs) {
             this._trackEnd(this._endSession(camId, t, "grace-expired"));
         }
+    }
+
+    /**
+     * Feed one tick's pixel-motion blobs.
+     *
+     * Called on every detector tick alongside `observe` — the ticks the
+     * motion gate skipped for the model are the ones that matter most here.
+     * Maintains the camera's motion tracks and opens a "motion" session
+     * when a track qualifies and the camera is idle. While a person session
+     * is active this changes nothing (the tracks are flushed so motion seen
+     * during the session can't be stitched to motion after it); while a
+     * motion session is active, continued qualified motion is what refreshes
+     * its grace.
+     *
+     * @param {string} camId
+     * @param {Array<{bbox: object, areaFraction: number, anchor: object}>} blobs
+     */
+    observeMotion(camId, blobs) {
+        const t = this.now();
+        const sess = this.sessions.get(camId);
+
+        if (sess && sess.type !== "motion") {
+            const stale = this.motionTrackers.get(camId);
+            if (stale) stale.flush();
+            return;
+        }
+
+        if (this.settings.get("detection.motionTracks", camId)) {
+            const zones = this.getZones(camId) || [];
+            // Same release valve as detections: a blob anchored solely inside
+            // an ignore zone never reaches the tracker.
+            const kept = (blobs || []).filter((b) => b && b.bbox && !isIgnored(zones, b.bbox));
+            const mtracker = this._motionTracker(camId);
+            const { active, qualified } = mtracker.update(kept, t, this._motionThresholds(camId));
+
+            // Zone visits, noted exactly as person tracks note them (the
+            // Tracker's noteZone is track-shape-only), so a motion event
+            // can say where the movement was.
+            const tracker = this._tracker(camId);
+            for (const track of active) {
+                tracker.noteZone(track, primaryZone(zones, track.bbox), t);
+            }
+
+            if (sess && sess.type === "motion") {
+                // Presence is "seen in *this* tick", not "track still open"
+                // — the same rule observe() applies to people. A track
+                // coasting through its missed-tick allowance must not keep
+                // the session's grace refreshed, or every motion event
+                // would run long by the full allowance.
+                const seenNow = active.filter((tr) => tr.lastSeenAt === t);
+                const bound = seenNow.find((tr) => tr.id === sess.motionTrackId)
+                    || seenNow[0]
+                    || null;
+                if (bound) {
+                    sess.lastMotionAt = t;
+                    sess.motionTrack = bound;
+                    sess.motionTrackId = bound.id;
+                    sess.classification = classifyTrack(bound, this._thresholds(camId), t);
+                }
+            } else if (!sess && qualified.length) {
+                this._startMotionSession(camId, t, qualified[0]);
+                return;
+            }
+        }
+
+        // End checks for an active motion session. They live here as well as
+        // in observe() so a session whose feature was toggled off mid-pass
+        // still ends on its grace instead of waiting for the length cap.
+        const cur = this.sessions.get(camId);
+        if (cur && cur.type === "motion") {
+            const maxClipMs = this.settings.get("recording.maxClipSeconds", camId) * 1000;
+            if (t - cur.startedAt >= maxClipMs) {
+                this._trackEnd(this._endSession(camId, t, "max-length"));
+                return;
+            }
+            const graceMs = this.settings.get("recording.graceMs", camId);
+            if (t - cur.lastMotionAt >= graceMs) {
+                this._trackEnd(this._endSession(camId, t, "grace-expired"));
+            }
+        }
+    }
+
+    /** Open a session on pixel motion alone. Mirrors _startSession. */
+    _startMotionSession(camId, t, motionTrack) {
+        const cam = this.getCam(camId);
+        if (!cam) return;
+
+        const recordingOn = this.settings.get("recording.enabled", camId);
+        const diskOk = !this.storage || this.storage.canRecord();
+
+        let recorder = null;
+        if (recordingOn && diskOk) {
+            try {
+                recorder = this.recorderFactory(cam, {
+                    recordingCfg: this._recordingCfg(camId),
+                    clipsRoot: this.clipsRoot,
+                    frameBuffer: cam.frameBuffer || null,
+                    startedAt: new Date(t),
+                    eventType: "motion",
+                    logger: this.log
+                });
+                recorder.start();
+            } catch (err) {
+                this.log.warn(`[hub] motion recorder failed to start for ${camId}: ${err && err.message}`);
+                recorder = null;
+            }
+        }
+
+        const skipReason = !recordingOn ? "recording-disabled"
+            : !diskOk ? "storage-paused"
+            : null;
+
+        let rowId = null;
+        try {
+            rowId = this.store.insertSession({
+                camId,
+                type: "motion",
+                startedAtMs: t,
+                metadata: skipReason ? { clipSkipped: skipReason } : null
+            });
+        } catch (err) {
+            this.log.warn(`[hub] store.insertSession (motion) failed for ${camId}: ${err && err.message}`);
+        }
+
+        this.sessions.set(camId, {
+            type: "motion",
+            rowId,
+            recorder,
+            startedAt: t,
+            lastPersonAt: t,
+            lastMotionAt: t,
+            detectionCount: 0,
+            peakPersonCount: 0,
+            maxConfidence: 0,
+            track: null,
+            motionTrack,
+            motionTrackId: motionTrack ? motionTrack.id : null,
+            classification: motionTrack
+                ? classifyTrack(motionTrack, this._thresholds(camId), t)
+                : null
+        });
+
+        if (recorder && rowId) {
+            recorder.writeThumbnail().then((rel) => {
+                if (rel) {
+                    try { this.store.setThumb(rowId, rel); } catch (_) { /* non-fatal */ }
+                }
+            }).catch(() => { /* logged inside */ });
+        }
+
+        this.log.info(
+            `[hub] motion session started cam=${camId} id=${rowId ?? "?"}` +
+            (skipReason ? ` (no clip: ${skipReason})` : "")
+        );
+    }
+
+    /**
+     * Turn an open motion session into a person session, in place: the row's
+     * type flips, the recorder and the start time carry over, and the caller
+     * (observe) goes on to attach the person track as usual. The clip file
+     * keeps the name it was spawned with — "_motion" — since the recorder
+     * determines its path at spawn; the event itself is a person event.
+     */
+    _convertMotionSession(camId, sess, t) {
+        sess.type = "person";
+        sess.startedAsMotion = true;
+        sess.lastPersonAt = t;
+        if (sess.rowId) {
+            try { this.store.setType(sess.rowId, "person"); } catch (_) { /* non-fatal */ }
+        }
+        this.log.info(`[hub] motion session converted to person cam=${camId} id=${sess.rowId ?? "?"}`);
     }
 
     /**
@@ -225,6 +448,8 @@ class SessionManager {
     async forceEnd(camId, reason) {
         const tracker = this.trackers.get(camId);
         if (tracker) tracker.flush();
+        const motionTracker = this.motionTrackers.get(camId);
+        if (motionTracker) motionTracker.flush();
         this._emitBehavior(camId, null, 0);
         if (!this.sessions.has(camId)) {
             // Nothing open, but an earlier grace-triggered end may still be
@@ -296,6 +521,7 @@ class SessionManager {
         }
 
         this.sessions.set(camId, {
+            type: "person",
             rowId,
             recorder,
             startedAt: t,
@@ -359,9 +585,13 @@ class SessionManager {
             return null;
         }
 
+        const isMotion = sess.type === "motion";
+        const endTrack = isMotion ? sess.motionTrack : sess.track;
         const classification = sess.classification
-            || (sess.track ? classifyTrack(sess.track, this._thresholds(camId), t) : null);
-        const description = this._describe(camId, sess, classification, duration);
+            || (endTrack ? classifyTrack(endTrack, this._thresholds(camId), t) : null);
+        const description = isMotion
+            ? this._describeMotion(camId, sess)
+            : this._describe(camId, sess, classification, duration);
 
         // Finalize the row now, with what we know. The clip path is already
         // determined at spawn time, so waiting for ffmpeg would delay the event
@@ -372,15 +602,31 @@ class SessionManager {
                     id: sess.rowId,
                     endedAtMs: t,
                     detectionCount: sess.detectionCount,
-                    maxConfidence: sess.maxConfidence,
+                    maxConfidence: isMotion ? null : sess.maxConfidence,
                     clipPath: sess.recorder ? sess.recorder.relPath : null,
                     thumbPath: sess.recorder ? sess.recorder.thumbRelPath : null,
                     clipBytes: null,
                     description,
                     behavior: classification ? classification.behavior : null,
-                    zones: sess.track ? sess.track.zoneVisits : null,
-                    track: sess.track ? summarizeTrack(sess.track, classification) : null,
-                    metadata: { reason, peakPersonCount: sess.peakPersonCount }
+                    zones: endTrack ? endTrack.zoneVisits : null,
+                    track: endTrack ? summarizeTrack(endTrack, classification) : null,
+                    metadata: isMotion
+                        ? {
+                            reason: "motion-track",
+                            endReason: reason,
+                            peakAreaFraction: round3(sess.motionTrack
+                                ? sess.motionTrack.peakAreaFraction : null),
+                            pathLength: round3(sess.motionTrack
+                                ? sess.motionTrack.pathLength : null),
+                            displacement: classification
+                                ? round3(classification.displacement) : null,
+                            durationMs: duration
+                        }
+                        : {
+                            reason,
+                            peakPersonCount: sess.peakPersonCount,
+                            ...(sess.startedAsMotion ? { startedAs: "motion" } : {})
+                        }
                 });
             } catch (err) {
                 this.log.warn(`[hub] store.finalizeSession failed for ${camId}: ${err && err.message}`);
@@ -434,6 +680,19 @@ class SessionManager {
             });
         } catch (err) {
             this.log.warn(`[hub] describe failed for ${camId}: ${err && err.message}`);
+            return null;
+        }
+    }
+
+    _describeMotion(camId, sess) {
+        try {
+            return describeMotion({
+                camId,
+                friendlyName: this.settings.get("events.friendlyName", camId) || null,
+                zoneVisits: sess.motionTrack ? sess.motionTrack.zoneVisits : []
+            });
+        } catch (err) {
+            this.log.warn(`[hub] describe (motion) failed for ${camId}: ${err && err.message}`);
             return null;
         }
     }

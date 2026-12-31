@@ -340,6 +340,18 @@ class Store {
         return info.changes === 1;
     }
 
+    /**
+     * Change a live row's type. Exists for one transition: a session that
+     * opened as "motion" (pixel movement only) becomes "person" the moment
+     * the model recognises someone during the same pass — same row, same
+     * clip, no second event for one piece of activity.
+     */
+    setType(id, type) {
+        const info = this.db.prepare("UPDATE events SET type = ? WHERE id = ?")
+            .run(type, id);
+        return info.changes === 1;
+    }
+
     deleteSession(id) {
         const info = this.db.prepare("DELETE FROM events WHERE id = ?").run(id);
         return info.changes === 1;

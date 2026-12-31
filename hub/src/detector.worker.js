@@ -7,8 +7,12 @@
  * inference requests from the main thread:
  *
  *   in   { kind: "infer", jobId, camId, frameSeq, jpeg: ArrayBuffer,
- *          confidence, motionGate, motionThreshold, force }
- *   out  { kind: "result", jobId, camId, frameSeq, detections, latencyMs, skipped }
+ *          confidence, motionGate, motionThreshold, force, trackMotion }
+ *   out  { kind: "result", jobId, camId, frameSeq, detections, blobs,
+ *          latencyMs, skipped }
+ *        `blobs` is the tick's pixel-motion blobs (motion-tracker.js) when
+ *        the job carried `trackMotion`, else null. It is present on skipped
+ *        results too — following the motion is the point of the exercise.
  *   out  { kind: "error",  jobId, message }
  *
  * ============================================================================
@@ -56,6 +60,7 @@
  */
 
 const { parentPort, workerData } = require("node:worker_threads");
+const { FrameDiffer } = require("./motion-tracker");
 
 // Lazy-required so a missing dep produces a clean message to the main thread
 // instead of killing the worker before it can report anything.
@@ -79,6 +84,21 @@ let session;
 let inputTensor;
 let inputBuffer;
 const signatures = new Map();      // camId -> Uint8Array(SIG_CELLS)
+// Per-camera pixel-motion differs (motion-tracker.js). Fed the same frame
+// the gate sees, on every live tick — including ticks the gate skips — so
+// the session layer can follow the moving patch itself when the model
+// recognises nobody. Only live ticks carry `trackMotion`; out-of-band jobs
+// (clip re-examination) must not disturb the reference frame.
+const motionDiffers = new Map();   // camId -> FrameDiffer
+
+function differFor(camId) {
+    let differ = motionDiffers.get(camId);
+    if (!differ) {
+        differ = new FrameDiffer();
+        motionDiffers.set(camId, differ);
+    }
+    return differ;
+}
 
 async function init() {
     try {
@@ -149,6 +169,15 @@ async function infer(msg) {
                 .toBuffer({ resolveWithObject: true }));
         }
 
+        // Pixel-motion blobs for this tick, computed before the gate so a
+        // gate-skipped tick still reports what moved. Note the frame here is
+        // the one the gate sees: when the processed (dewarped) view is in
+        // use the blobs are in that view's coordinates, unlike detections,
+        // which are mapped back before leaving the worker.
+        const blobs = msg.trackMotion
+            ? differFor(msg.camId).blobsFor(data, INPUT_W, INPUT_H)
+            : null;
+
         if (msg.motionGate && !msg.force) {
             const moved = checkMotion(msg.camId, data, msg.motionThreshold);
             if (!moved) {
@@ -158,6 +187,7 @@ async function infer(msg) {
                     camId: msg.camId,
                     frameSeq: msg.frameSeq,
                     detections: [],
+                    blobs,
                     skipped: true,
                     latencyMs: Date.now() - t0
                 });
@@ -197,6 +227,7 @@ async function infer(msg) {
             camId: msg.camId,
             frameSeq: msg.frameSeq,
             detections,
+            blobs,
             skipped: false,
             latencyMs: Date.now() - t0
         });
@@ -489,7 +520,11 @@ if (parentPort) {
     parentPort.on("message", async (msg) => {
         if (!msg || typeof msg !== "object") return;
         if (msg.kind === "infer") return infer(msg);
-        if (msg.kind === "forget") { signatures.delete(msg.camId); return; }
+        if (msg.kind === "forget") {
+            signatures.delete(msg.camId);
+            motionDiffers.delete(msg.camId);
+            return;
+        }
         if (msg.kind === "shutdown") {
             try { if (session) await session.release(); } catch (_) { /* ignore */ }
             process.exit(0);

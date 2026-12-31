@@ -283,10 +283,33 @@ function describeDoorOpen({ zoneName }) {
     return finish(`${subject} opened`);
 }
 
+/**
+ * The sentence for a motion-track event.
+ *
+ * Deliberately plainer than the person sentences: the hub knows something
+ * person-sized moved, not that someone was there, and the wording has to
+ * carry that honesty — "Movement at the Door.", never "Someone...". With a
+ * zone the patch spent real time in, the zone names it, the same way the
+ * person describer prefers a named place over the camera.
+ *
+ * @param {object} input
+ * @param {string} input.camId
+ * @param {string} [input.friendlyName]
+ * @param {Array}  [input.zoneVisits]  [{ name, kind, enteredAt, leftAt }]
+ */
+function describeMotion(input) {
+    const { camId, friendlyName, zoneVisits = [] } = input || {};
+    const place = friendlyName || camId || "the camera";
+    const dwell = longestVisit(dedupeVisits(zoneVisits));
+    if (dwell) return finish(`Movement by ${the(dwell.name)}`);
+    return finish(`Movement at ${the(place)}`);
+}
+
 module.exports = {
     describeEvent,
     describeOffline,
     describeDoorOpen,
+    describeMotion,
     formatDuration,
     dedupeVisits,
     timeQualifier,

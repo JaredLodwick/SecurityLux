@@ -49,17 +49,24 @@ class Detector {
      *   `(observation) => void` where observation is
      *   `{ camId, detections: [{cls, confidence, bbox}], hasPerson, frameSeq, ts, skipped }`
      *   and each bbox is normalized 0-1 cx/cy/w/h.
+     * @param {Function} [opts.onMotion]
+     *   `(motion) => void` where motion is `{ camId, blobs, frameSeq, ts }`
+     *   and each blob is `{ bbox, areaFraction, anchor }` from
+     *   motion-tracker.js. Called on every tick that produced blobs,
+     *   including gate-skipped ticks — the worker only computes blobs when
+     *   this callback is provided.
      * @param {Function} [opts.isSessionActive]  `(camId) => boolean`; disables the motion gate.
      * @param {object} [opts.logger]
      * @param {string} [opts.modelDir]     Override for tests.
      */
-    constructor({ settings, detectionCfg, onObservation, isSessionActive, logger, modelDir }) {
+    constructor({ settings, detectionCfg, onObservation, onMotion, isSessionActive, logger, modelDir }) {
         if (!settings) throw new Error("Detector: settings is required");
         if (typeof onObservation !== "function") throw new Error("Detector: onObservation is required");
 
         this.settings = settings;
         this.cfg = detectionCfg || {};
         this.onObservation = onObservation;
+        this.onMotion = typeof onMotion === "function" ? onMotion : null;
         this.isSessionActive = isSessionActive || (() => false);
         this.log = logger || console;
         this.modelDir = expandHome(modelDir || DEFAULT_MODEL_DIR);
@@ -349,6 +356,18 @@ class Detector {
             } catch (err) {
                 this.log.warn(`[hub] onObservation handler threw: ${err && err.message}`);
             }
+            if (this.onMotion && Array.isArray(result.blobs)) {
+                try {
+                    this.onMotion({
+                        camId,
+                        blobs: result.blobs,
+                        frameSeq: result.frameSeq,
+                        ts: Date.now()
+                    });
+                } catch (err) {
+                    this.log.warn(`[hub] onMotion handler threw: ${err && err.message}`);
+                }
+            }
         } catch (_) {
             // The worker exit path already logs; don't double-report per tick.
         } finally {
@@ -382,6 +401,11 @@ class Detector {
                     motionThreshold: this.settings.get("detection.motionThreshold", camId),
                     processedView: !!this.settings.get("detection.useProcessedView", camId),
                     processedStrength: this.settings.get("detection.processedStrength", camId),
+                    // Only live ticks feed the motion tracker, and only when
+                    // someone is listening — out-of-band jobs (inferJpeg)
+                    // never set this, so re-examining a recorded clip can't
+                    // poison the live tracker's reference frame.
+                    trackMotion: !!this.onMotion,
                     force: this._shouldForce(camId, entry, now),
                     jpeg: ab
                 }, [ab]);

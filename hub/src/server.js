@@ -663,6 +663,7 @@ class HubServer {
             settings: this.settings,
             detectionCfg: this.detectionCfg,
             onObservation: (obs) => this._onDetection(obs),
+            onMotion: (m) => this._onMotion(m),
             isSessionActive: (camId) => this.sessionManager.isActive(camId),
             logger: categoryLogger(this.log, "motion")
         });
@@ -720,6 +721,12 @@ class HubServer {
             cam.lastDetectionAt = obs.ts || Date.now();
         }
         if (this.sessionManager) this.sessionManager.observe(obs.camId, detections);
+    }
+
+    _onMotion (m) {
+        if (!m || !m.camId) return;
+        if (!this.clockIsSane()) return;
+        if (this.sessionManager) this.sessionManager.observeMotion(m.camId, m.blobs || []);
     }
 
     /**

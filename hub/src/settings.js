@@ -322,6 +322,48 @@ const SCHEMA = {
               "1 is the full fisheye correction. Only matters when detecting on the " +
               "dewarped view."
     },
+    "detection.motionTracks": {
+        group: "detection", type: "boolean", default: true, scope: "both",
+        label: "Motion-track events",
+        help: "Follow the pixel motion itself, not just the person model: when a " +
+              "person-sized patch of the picture moves through the frame for a " +
+              "moment or more and the model recognised nobody, a movement event " +
+              "is logged with its own clip. Movement events are for review — " +
+              "they never send webhook alerts. If the model does recognise " +
+              "someone during the pass, the event becomes a normal person event."
+    },
+    "detection.motionMinSeconds": {
+        group: "detection", type: "float", default: 1.2, min: 0.2, max: 30,
+        scope: "both", advanced: true,
+        label: "Motion event minimum duration", unit: "s",
+        help: "How long a moving patch must persist before it can open a " +
+              "movement event. Shorter catches brisker passes; longer filters " +
+              "out glitches and light flicker."
+    },
+    "detection.motionMinArea": {
+        group: "detection", type: "float", default: 0.004, min: 0.0005, max: 0.2,
+        scope: "both", advanced: true,
+        label: "Motion event minimum size",
+        help: "Smallest moving patch, as a fraction of the frame, that can open " +
+              "a movement event. Below this it's a speck — a moth, a rain streak."
+    },
+    "detection.motionMaxArea": {
+        group: "detection", type: "float", default: 0.45, min: 0.05, max: 1,
+        scope: "both", advanced: true,
+        label: "Motion event maximum size",
+        help: "Largest moving patch, as a fraction of the frame, that can open " +
+              "a movement event. Anything bigger is a lighting change — a light " +
+              "switching on moves the whole picture at once — not a subject."
+    },
+    "detection.motionMinTravel": {
+        group: "detection", type: "float", default: 0.08, min: 0.01, max: 1,
+        scope: "both", advanced: true,
+        label: "Motion event minimum travel",
+        help: "How far a moving patch must travel, as a fraction of the frame " +
+              "width, before it counts as going somewhere. A patch that only " +
+              "shimmers in place (a shadow edge, a flickering light) never " +
+              "qualifies, however long it lasts."
+    },
 
     // ---- Doors ----------------------------------------------------------
     //

@@ -70,6 +70,10 @@ function checkOffline(hub) {
 }
 
 function onEventFinalized(hub, event) {
+    // Motion-track events are review-tier: they exist so a pass the person
+    // model missed is in the log with a clip, not to push anyone's phone.
+    // A converted event arrives here as type "person" and notifies as usual.
+    if (event && event.type === "motion") return;
     const webhookUrl = hub.settings && hub.settings.get("events.webhookUrl");
     if (!webhookUrl) return;
     postWebhook(hub, webhookUrl, event);
@@ -125,11 +129,13 @@ function redescribeEvent(hub, eventId) {
     if (!hub.store) return { ok: false, error: "event store unavailable" };
     const event = hub.store.getEvent(eventId);
     if (!event) return { ok: false, error: "event not found" };
-    // Offline alerts and door events have their own wording and no track
-    // to re-read — running the person describer over them would replace
-    // "The trash room door opened." with a sentence about someone who may
-    // not even be in frame.
-    if (event.type === "camera_offline" || event.type === "door") return { ok: true, event };
+    // Offline alerts, door events, and motion events have their own wording
+    // and no person track to re-read — running the person describer over
+    // them would replace "The trash room door opened." (or "Movement at
+    // the Door.") with a sentence about someone who may not even be in frame.
+    if (event.type === "camera_offline" || event.type === "door" || event.type === "motion") {
+        return { ok: true, event };
+    }
 
     const description = describeEvent({
         camId: event.cam_id,
@@ -160,7 +166,7 @@ function redescribeAll(hub, camId) {
     const events = hub.store.queryEvents({ camId, limit: 500 });
     let updated = 0;
     for (const event of events) {
-        if (event.type === "camera_offline" || event.type === "door") continue;
+        if (event.type === "camera_offline" || event.type === "door" || event.type === "motion") continue;
         if (redescribeEvent(hub, event.id).ok) updated += 1;
     }
     return { updated };
